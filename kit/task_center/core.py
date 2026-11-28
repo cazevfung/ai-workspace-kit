@@ -1501,8 +1501,27 @@ class Center:
         # `criteria=[]`——它谁都领不走（claim 报 CRITERIA_NOT_JUDGEABLE），
         # docs/protocol.md 那句「`ready` / `rework` / 在飞的单必须至少 1 项」也就成了假话。
         # 池子里的单仍然可以反复改描述而条件照旧空着（落点仍是 planned）。
-        reason, checks = text(data, "reason"), criteria(
-            data, "ready" if restarting else ticket["state"])
+        reason = text(data, "reason")
+        landing_state = "ready" if restarting else ticket["state"]
+        # 「没传 criteria」与「传了空列表」不是一件事（AWK-128）：`criteria` 在 payload
+        # 里是可选的，而这里以前用 `data.get("criteria") or []` 的等价读法，把 `None`、
+        # `[]` 与「没这个键」压成同一个值——于是只改一句话的 revise 也会把判据清成 `[]`、
+        # 把 `criteria_version` 推高一级（2026-11-28 05:20 对 planned 的 AWK-127 现场：
+        # 只改一处小节号，回执 `criteria_version 1→2`、`criteria: []`）。判据文本一旦
+        # 没了只能从 events 里重抄，而 planned 的空条件不被任何闸门拦，损失是静默的。
+        # 所以这里按**键在不在**分岔，与 deliverable 的「不传则保留」同一口径。
+        if "criteria" in data:
+            checks = criteria(data, landing_state)
+        else:
+            checks = json.loads(ticket["criteria"])
+            # 保留原值不等于放宽下限：落点不是 planned 时原值也至少要有一条，
+            # 否则 `revise_ticket(restart=true)` 就成了 AW-109 那个漏口的第二条路
+            # （planned + 空条件 → restart → 落出一行 state=ready 且 criteria=[]）。
+            # 只判条数、不重判形状：库里已有的条件行不回溯（PRD-013 D1）。
+            require(checks or landing_state in EMPTY_CRITERIA_STATES, "CRITERIA_NOT_JUDGEABLE",
+                    f"{ticket['id']} 的落点是 {landing_state}，至少要有一条判据才能落在那里；"
+                    "这次没传 criteria（不传等于保留原值），而库里那条是空的——"
+                    "先显式传回判据再改这张单；一行未写")
         deliverable = ticket["deliverable"]
         if "deliverable" in data:
             deliverable = text(data, "deliverable", 500)
