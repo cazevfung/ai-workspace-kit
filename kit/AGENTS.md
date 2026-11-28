@@ -71,7 +71,7 @@ skill 只有名字和描述会进提示，模型可能该用而没用；脚本�
 
 ## 收尾（一轮怎么算说完）
 
-**一轮的收尾是一件能被判定的事，不是一句「做完了」。** `tasks/round.md` 顶部两行写 `轮次：R-00N` 与 `状态：…`（进行中 / 等一句答复 / 已收尾 / 需重开），历史轮次在 `tasks/rounds.md` 各占一行；要说这一轮完了，就按 `docs/closing.md` 写七节的包到 `tasks/closing-<轮次>.md`。
+**一轮的收尾是一件能被判定的事，不是一句「做完了」。** `tasks/round.md` 顶部两行写 `轮次：R-00N` 与 `状态：…`（进行中 / 等一句答复 / 已收尾 / 需重开），历史轮次在 `tasks/rounds.md` 各占一行；要说这一轮完了，就按 `docs/closing.md` 写七节的包到 `tasks/closing-<轮次>.md`。本节写的 `tasks/…` 都是**装出来的工作区**里的路径；套件仓库自己的轮次与本轮目标在仓库根的 `tasks/`，`kit/tasks/` 里只有起步模板，不随安装包走。
 
 说「这一轮结束」之前先跑一次闸门，两条命令各管一层：
 
@@ -128,7 +128,7 @@ python tools/auto_merge.py --ticket <工单号> --record-only # 已合并且无�
 | 路径 | 内容 |
 | --- | --- |
 | `PRD/` | 需求文档，`PRD-00N-名称.md`，历史版本不得无记录覆盖 |
-| `tasks/` | 计划与执行记录；`tasks/round.md` 是本轮目标，历史在 `tasks/rounds.md` |
+| `tasks/` | **装出来的工作区**里的计划与执行记录；`tasks/round.md` 是本轮目标，历史在 `tasks/rounds.md`。装出来是起步模板四件（`progress.md`、`round.md`、`rounds.md`、`plan-001-启动.md`），套件自己的历史计划与轮次账本在仓库根的 `tasks/` |
 | `.agents/skills/` | 本工作区专用 skill |
 | `task_center/` `tests/` `docs/` `examples/` | 工单核心代码与测试，仓库根就能跑 |
 | `.worktrees/<工单号>/` | 当前工单的工作树，检出 `ticket/<工单号>`；主检出不切分支 |

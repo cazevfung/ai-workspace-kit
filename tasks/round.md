@@ -3,6 +3,8 @@
 轮次：R-025
 状态：已收尾
 
+> 这份是**套件自己的**轮次，放在套件仓库根的 `tasks/`，不随安装包走；装出去的 `<工作区>/tasks/round.md` 是起步模板。轮次号与状态位是 R-025 当时的事实，不因为搬家而改。
+
 ## 本轮目标
 
 1. **同步**：把 `D:/AI工作区` 当前 master 的框架（`task_center` / `tools` / `tests` / `examples` / `docs` / `.githooks`）、22 个通用技能、6 个工作区技能与 16 份 PRD 同步进 `kit/` 与 `skills/`；把 `panel/` 与 `D:/cindy-dashboard` 逐文件核一遍，结论写成证据。
