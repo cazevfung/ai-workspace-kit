@@ -142,6 +142,8 @@ class RepoFixture(unittest.TestCase):
             "notices": [{"status": "sent", "detail": "已把回执发回原会话"}],
         }
         self.records = []
+        # `--fix-provenance` 只交 source / note，单独记一份，免得与合并记录混在一起。
+        self.repairs = []
         # 「被验收的那棵树」的 sha：默认跟着分支 tip 走（正常路径），用例可以改成某个固定
         # 值造「验收后又提交」的现场，或改成 None 造 schema 9 之前的老提交。
         self.reviewed_head = "tip"
@@ -214,11 +216,61 @@ class RepoFixture(unittest.TestCase):
         self.commit(message)
         self.git("checkout", "master")
 
+    def merge_left_unrecorded(self, *, by_hand=False):
+        """造出「已经合了、记录没写」的半截现场；工作树与分支都留着。
+
+        `by_hand=True` 用 `git commit` 落下合并提交（reflog 是 `commit (merge)`），
+        这是「别人手工合的」那种现场（AWK-121）；不给时走 `git merge`，是工具自己
+        合过、只是记录没写的那种现场（AWK-122）。
+        """
+        self.branch_work({"feature.txt": "feature\n"})
+        if by_hand:
+            self.git("merge", "--no-ff", "--no-commit", self.BRANCH)
+            self.git("commit", "--no-verify", "-m",
+                     f"Merge {self.BRANCH} into master（工单 {self.TICKET}）")
+        else:
+            self.git("merge", "--no-ff", self.BRANCH, "-m",
+                     f"Merge {self.BRANCH} into master（工单 {self.TICKET}）")
+        commit = self.head()
+        self.git("worktree", "add", str(self.repo / ".worktrees" / self.TICKET), self.BRANCH)
+        return commit
+
     # --- 跑一遍流程 -------------------------------------------------------
 
     def record(self, payload):
         self.records.append(payload)
         return {"merge_id": "merge-1", **payload}
+
+    def record_repair(self, payload):
+        self.repairs.append(payload)
+        return {"merge_id": "merge-1", "changed": True, **payload}
+
+    def failure_text(self, exc):
+        """`main` 把 Fail 转成的三行（含可选的状态名）；两个跑流程的入口共用。"""
+        chunks = [f"合并中止 · {exc.step}\n"]
+        if getattr(exc, "code", ""):
+            chunks.append(f"状态：{exc.code}\n")
+        chunks.append(f"原因：{exc.reason}\n")
+        if exc.fix:
+            chunks.append(f"怎么补：{exc.fix}\n")
+        return "".join(chunks)
+
+    def run_repair(self):
+        """只跑 `--fix-provenance` 那一条：读已有记录 → 按证据推来源 → 交 source/note。"""
+        chunks = []
+        try:
+            code = auto_merge.repair_provenance(
+                self.repo,
+                self.TICKET,
+                ticket_reader=lambda ticket_id: self.ticket(),
+                repair_recorder=self.record_repair,
+                emit=chunks.append,
+                env=self.env,
+            )
+        except auto_merge.Fail as exc:
+            chunks.append(self.failure_text(exc))
+            code = 1
+        return code, "".join(chunks)
 
     def run_merge(self, **kwargs):
         chunks = []
@@ -240,13 +292,7 @@ class RepoFixture(unittest.TestCase):
             )
         except auto_merge.Fail as exc:
             # run_merge 用异常表达「哪一步没过」，main 负责转成退出码并打印补救；这里照做。
-            chunks.append(f"合并中止 · {exc.step}\n")
-            if getattr(exc, "code", ""):
-                # main 会多印一行状态名；这里也必须印，否则用例断言不到「报的是哪个状态」。
-                chunks.append(f"状态：{exc.code}\n")
-            chunks.append(f"原因：{exc.reason}\n")
-            if exc.fix:
-                chunks.append(f"怎么补：{exc.fix}\n")
+            chunks.append(self.failure_text(exc))
             code = 1
         return code, "".join(chunks)
 
@@ -1522,11 +1568,7 @@ class RecordOnlyTest(RepoFixture):
 
     def merged_without_record(self):
         """造出半截现场：真合一次，工作树与分支都留着（模拟断在写记录之前）。"""
-        self.branch_work({"feature.txt": "feature\n"})
-        self.git("merge", "--no-ff", self.BRANCH, "-m", f"Merge {self.BRANCH} into master（工单 {self.TICKET}）")
-        commit = self.head()
-        self.git("worktree", "add", str(self.repo / ".worktrees" / self.TICKET), self.BRANCH)
-        return commit
+        return self.merge_left_unrecorded()
 
     def worktree_dir(self):
         return self.repo / ".worktrees" / self.TICKET
@@ -1613,6 +1655,105 @@ class RecordOnlyTest(RepoFixture):
         self.assertEqual([], self.records)
         self.assertEqual(before, self.head())
         self.assertTrue(self.branch_exists())
+
+    # --- AWK-125：补记时能分清「工具合到一半断了」与「别人手工合的」 ---------
+
+    def test_tool_journal_means_auto_merge(self):
+        """有 journal（step=merged）→ 工具自己合过：source=auto_merge，note 留空。
+
+        这是「auto_merge 自己合完、记录没写」的现场（AWK-122）：真实合并之后工具
+        立刻写了 `.data/merge-journal/<单号>.json`，step 会从 merged 走到 tests-passed。
+        """
+        commit = self.merged_without_record()
+        auto_merge.write_journal(self.repo, self.TICKET, {
+            "ticket_id": self.TICKET, "commit": commit, "step": "merged",
+        })
+        code, out = self.run_merge(record_only=True)
+        self.assertEqual(0, code, out)
+        self.assertEqual(1, len(self.records), out)
+        self.assertEqual(commit, self.records[0]["commit"])
+        self.assertEqual("auto_merge", self.records[0]["source"])
+        self.assertIsNone(self.records[0].get("note"),
+                          "工具自己合过的不写 note：source=auto_merge 已经说明四步都跑过")
+        self.assertIn("step=merged", out)
+        self.assertIn("source=auto_merge", out)
+
+    def test_no_journal_means_a_hand_merge_with_evidence_in_the_note(self):
+        """没有 journal + reflog 是 `commit (merge)` → 手工合并：source=manual，note 写依据。
+
+        这是 AWK-121 的现场：执行会话用 `git commit --no-verify` 手工落下的合并提交。
+        断言落在 source 与 note 的内容上，不是只断言「写进去了」。
+        """
+        commit = self.merge_left_unrecorded(by_hand=True)
+        code, out = self.run_merge(record_only=True)
+        self.assertEqual(0, code, out)
+        self.assertEqual(1, len(self.records), out)
+        row = self.records[0]
+        self.assertEqual("manual", row["source"])
+        self.assertIn(".data/merge-journal/AW-900.json", row["note"])
+        self.assertIn("commit (merge)", row["note"])
+        self.assertIn("冲突预演", row["note"], "note 要写清闸门哪几步没跑")
+        self.assertIn("全量测试", row["note"])
+        self.assertEqual(commit, row["commit"])
+        self.assertIn("source=manual", out)
+
+
+class FixProvenanceTest(RepoFixture):
+    """`--fix-provenance`（AWK-125）：只改已有合并记录的 source / note，别的列一个不动。
+
+    这是 AWK-121 那行的出口：那次合并是执行会话用 `git commit --no-verify` 手工落下的
+    （reflog 里是 `commit (merge)`），`--record-only` 却按自己的身份写了 source=auto_merge。
+    修它的入口必须也是工具，不是手写 SQL：库里要留下改前改后的值、依据与当场跑过的命令。
+    """
+
+    def seed_record(self, commit, source="auto_merge", note=None):
+        """库里已经那一行错的样子（与 AWK-121 同形：verified_by 与 note 都是 NULL）。"""
+        self.ticket_info["merges"] = [{
+            "id": "cab4b7e7-584a-4387-802e-25fa2b86bbe0",
+            "commit_sha": commit,
+            "target_branch": "master",
+            "tests": "tests/ 396 OK  tools/ 739 OK  | 合计 1135 项",
+            "reviewed_sha": self.branch_tip(),
+            "source": source,
+            "verified_by": None,
+            "verified_at": "2026-11-25T16:03:45Z",
+            "note": note,
+        }]
+
+    def test_hand_merge_is_rewritten_to_manual_with_the_evidence(self):
+        commit = self.merge_left_unrecorded(by_hand=True)
+        self.seed_record(commit)
+        code, out = self.run_repair()
+        self.assertEqual(0, code, out)
+        self.assertEqual(1, len(self.repairs), out)
+        payload = self.repairs[0]
+        self.assertEqual("manual", payload["source"])
+        self.assertIn("commit (merge)", payload["note"])
+        self.assertIn("merge-journal/AW-900.json", payload["note"])
+        self.assertIn("冲突预演", payload["note"])
+        # 进库的只有 source 与 note（外加定位用的两个键）：commit / reviewed_sha / tests
+        # 不随这次修改重写，别的一列也不动。
+        self.assertEqual({"project_id", "ticket_id", "source", "note"}, set(payload))
+        self.assertIn("source=auto_merge", out, "输出要点名改前是什么")
+        self.assertIn("source=manual", out, "输出要点名改后是什么")
+
+    def test_an_already_correct_row_is_left_alone(self):
+        commit = self.merge_left_unrecorded(by_hand=True)
+        self.seed_record(commit)
+        self.run_repair()
+        payload = self.repairs[0]
+        # 把库里那行改成工具刚算过的值，再跑一次：不许再写，也不许假装刚跑过一场核对。
+        self.ticket_info["merges"][0].update(source=payload["source"], note=payload["note"])
+        code, out = self.run_repair()
+        self.assertEqual(0, code, out)
+        self.assertEqual(1, len(self.repairs), "已经一致时不许再写一次")
+        self.assertIn("没有改任何字段", out)
+
+    def test_without_a_merge_record_there_is_nothing_to_repair(self):
+        code, out = self.run_repair()
+        self.assertEqual(1, code, out)
+        self.assertIn("没有合并记录", out)
+        self.assertEqual([], self.repairs)
 
 
 class MergeJournalTest(RepoFixture):

@@ -151,6 +151,10 @@ STEP_SCHEMA = "第 7 步 · 写记录前的 schema 闸门"
 STEP_FIND = "第 2 步 · 找合并提交（--record-only）"
 STEP_RECORD_TESTS = "第 5 步 · 全量测试（--record-only）"
 STEP_CLEANUP = "第 7 步 · 清理工作树与分支"
+# 只在「这次合并是谁做的」这一问上用（AWK-125）：`--record-only` 与新入口
+# `--fix-provenance` 都从现场证据（merge-journal / reflog）推来源，并把依据原样写给
+# 人看。正常合并路径不走这里——它刚自己跑完四步，不需要从证据猜。
+STEP_PROVENANCE = "第 7 步 · 认合并来源"
 
 # 缺省的测试入口就写在一个地方：本仓库的这一份。别的项目怎么跑测试由
 # `tools/merge-projects.json` 按 project_id 说，不在这里按项目名开分支。
@@ -693,6 +697,27 @@ def center_merge_recorder(center):
         return reply["result"]
 
     return record
+
+
+def center_repair_recorder(center):
+    """返回一个只改已有合并记录 source / note 的函数（调 repair_merge_provenance）。"""
+
+    def repair(payload):
+        # 每次一份新 request_id：同号重试会拿旧回执，而这条路径的 note 会随现场证据变。
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
+        reply = center.execute("repair_merge_provenance", payload,
+                               request_id=f"auto-merge-fix-{payload['ticket_id']}-{stamp}")
+        if not reply["ok"]:
+            error = reply["error"]
+            raise Fail(
+                STEP_PROVENANCE,
+                f"repair_merge_provenance 拒绝：{error['code']} {error['message']}",
+                "这一行一个字都没改。先按报错核对现场（记录在不在、提交在不在目标分支里），"
+                "再重跑；不要手写 SQL 改库里那一行。",
+            )
+        return reply["result"]
+
+    return repair
 
 
 EXEMPTIONS_PATH = REPO / "docs" / "unmerged-exemptions.json"
@@ -2136,6 +2161,20 @@ def journal_path(repo, ticket_id) -> Path:
     return main_checkout_root(repo) / JOURNAL_DIR / f"{ticket_id}.json"
 
 
+def read_journal(repo, ticket_id):
+    """读合并进程记录；文件不在、读不动或形状不对时返回 None。
+
+    只读，不改任何东西。`--record-only` 与 `--fix-provenance` 靠它回答「工具自己
+    合过没有」：工具在真实合并之后立刻写这份记录，没有它就说明这次合并不是它做的
+    （写不进去会当场打印警告，所以“不在”不是静默的）。
+    """
+    try:
+        info = json.loads(journal_path(repo, ticket_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return info if isinstance(info, dict) else None
+
+
 def write_journal(repo, ticket_id, payload, emit=None) -> bool:
     """写/刷新合并进程记录。失败只报告并返回 False，不抛 Fail。"""
     path = journal_path(repo, ticket_id)
@@ -2176,6 +2215,138 @@ def clear_journal(repo, ticket_id, emit=None, mark=None) -> None:
         return
     if emit:
         emit(f"合并进程记录已清：{path.as_posix()}")
+
+
+# 工具自己合过的三种 journal 状态：真实合并之后立刻写 `merged`，合并后测试通过改
+# `tests-passed`，写记录前的 schema 闸门失败时是 `migrate-failed`。三个都说明「合是工具合的」，
+# 差的只是记录。`rolled-back` 不在此列：那次合并没有留在目标分支上，不该补记录。
+TOOL_MERGE_STEPS = ("merged", "tests-passed", "migrate-failed")
+
+
+def merge_reflog_subject(repo, commit, env=None):
+    """那次合并提交在 reflog 里的那一句；找不到时返回 None。
+
+    人用 `git commit` 落下的合并提交摘要是 `commit (merge): …`，而 `git merge` 生成的是
+    `merge <分支>: Merge made by the 'ort' strategy.`。工具与人都会用 `git merge`，
+    所以第二种摘要分不出人和工具——真正的判据是 journal 在不在，这句只写进 note 供人复核。
+    """
+    proc = git(repo, "log", "-g", "--format=%H%x09%gs", step=STEP_PROVENANCE, check=False, env=env)
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        sha, _, subject = line.partition("\t")
+        sha = sha.strip()
+        if sha and (sha == commit or sha.startswith(commit) or commit.startswith(sha)):
+            return subject.strip()
+    return None
+
+
+def merge_provenance_from_evidence(repo, ticket_id, commit, *, filled_by, emit=None, env=None):
+    """按现场证据回答「合到这个提交的是谁」，返回 {"source", "note", "evidence"}。
+
+    `filled_by` 是写这条记录的场景（`record-only` / `repair`），只影响 note 里那句
+    「这一次做了什么」，不参与判断。两种现场：
+
+    - `.data/merge-journal/<单号>.json` 在，step 是 `merged` / `tests-passed` /
+      `migrate-failed`，且记的就是这个提交 → 工具自己合过，写 `source=auto_merge`。
+      note 留空：`auto_merge` 这一档本身就是「四步都跑过」的声明，不收辩解。
+    - journal 不在 → 别人手工合的，写 `source=manual`，note 写清依据（journal 不在、
+      reflog 是哪一句）与闸门哪几步没跑。**不给 `--source` / `--manual` 这类开关**：
+      让调用方自报等于把推定写成事实，那正是这张单要修的病根。
+    """
+    emit = emit or (lambda text: None)
+    shown = f"{JOURNAL_DIR.as_posix()}/{ticket_id}.json"
+    journal = read_journal(repo, ticket_id)
+    if journal is not None:
+        recorded = str(journal.get("commit") or "")
+        step = journal.get("step")
+        if recorded and recorded != commit:
+            raise Fail(
+                STEP_PROVENANCE,
+                f"合并进程记录 {shown} 记的是另一个提交（{recorded[:12]}，这次是 {commit[:12]}）。",
+                "先 `cat` 那份记录并与 git log 对一遍，确认要补/要改的是哪一次合并；"
+                "两个不同的提交之间不推来源。",
+            )
+        if step in TOOL_MERGE_STEPS:
+            evidence = f"{shown} 在，step={step}，commit={commit[:12]}"
+            emit(f"合并来源：{evidence} → 工具自己合过（source=auto_merge）")
+            return {"source": "auto_merge", "note": None, "evidence": evidence}
+        raise Fail(
+            STEP_PROVENANCE,
+            f"合并进程记录 {shown} 停在 step={step}，不是「合并成功、只差记录」的现场。",
+            "`rolled-back` 说明那次合并已经回滚；先核对 git log 与目标分支，不写合并记录。",
+        )
+
+    subject = merge_reflog_subject(repo, commit, env=env)
+    if subject is None:
+        reflog = f"reflog 里找不到 {commit[:12]} 的记录（本地 reflog 可能已过期，或仓库是克隆来的）"
+    elif subject.startswith("commit (merge)"):
+        reflog = f"reflog 里 {commit[:12]} 的摘要是 `{subject}`，是人用 `git commit` 落下的合并提交"
+    else:
+        reflog = (
+            f"reflog 里 {commit[:12]} 的摘要是 `{subject}`；工具与人跑的 `git merge --no-ff` "
+            "都会留这一句，所以判成人合并的依据是进程记录不在，不是这句摘要"
+        )
+    what = "--record-only 补记" if filled_by == "record-only" else "事后改来源"
+    closing = (
+        "这次补记前跑了全量测试（结论见 tests 列）"
+        if filled_by == "record-only"
+        else "这次只改 source 与 note，没有重跑合并；落点由工具当场 merge-base --is-ancestor 核对"
+    )
+    note = (
+        f"手工合并（{what}）：{shown} 不存在；{reflog}。"
+        f"冲突预演、临时工作树测试、合并后测试没跑过；{closing}。"
+    )
+    evidence = f"{shown} 不存在；{reflog}"
+    emit(f"合并来源：{evidence} → 别人手工合的（source=manual）")
+    return {"source": "manual", "note": note, "evidence": evidence}
+
+
+def repair_provenance(repo, ticket_id, *, ticket_reader, repair_recorder, emit=None, env=None):
+    """`--fix-provenance`：只改已有合并记录的 `source` / `note`，来源按现场证据推。
+
+    这是 AWK-121 那行的唯一出口：`merge_ticket` 对已有记录报 `ALREADY_MERGED`，
+    `repair_backfill_command` 只收 `source=backfill`，两条都不该为这一行放宽（AWK-125 C4）。
+    `commit_sha` / `reviewed_sha` / `tests` / `created_at` 一律不动；`manual` / `backfill`
+    两档的 `verified_by` 由库那边当场跑命令写下，不是调用方填的。
+    """
+    emit = emit or print
+    ticket = ticket_reader(ticket_id)
+    merges = ticket.get("merges") or []
+    if not merges:
+        raise Fail(
+            STEP_PROVENANCE,
+            f"工单 {ticket_id} 没有合并记录，没有可改的来源。",
+            "合并还没发生就走正常合并；合并成功、记录没写走 `--record-only`。",
+        )
+    row = merges[0]
+    commit = row.get("commit_sha") or ""
+    if not commit:
+        raise Fail(
+            STEP_PROVENANCE,
+            f"工单 {ticket_id} 的合并记录没有 commit_sha，说不出改的是哪一次合并。",
+            "先把那条记录核对清楚（git log / get_ticket），不按空提交推来源。",
+        )
+    emit(f"已有记录：source={row.get('source')}  note={row.get('note')}  commit={commit[:12]}")
+    provenance = merge_provenance_from_evidence(
+        repo, ticket_id, commit, filled_by="repair", emit=emit, env=env)
+    current_note = row.get("note")
+    if row.get("source") == provenance["source"] and (current_note or None) == provenance["note"]:
+        emit(f"合并来源已一致（source={provenance['source']}），没有改任何字段。")
+        return 0
+    payload = {
+        "project_id": ticket.get("project_id") or "",
+        "ticket_id": ticket_id,
+        "source": provenance["source"],
+    }
+    if provenance["note"] is not None:
+        payload["note"] = provenance["note"]
+    receipt = repair_recorder(payload)
+    emit(
+        f"已改：source={receipt.get('source')}  note={receipt.get('note')}  "
+        f"verified_by={receipt.get('verified_by')}"
+    )
+    return 0
 
 
 def cleanup_after_record(repo, ticket_id, branch, emit, env=None) -> list[str]:
@@ -2293,6 +2464,11 @@ def _record_only_steps(
         )
     emit(f"记录前测试通过：{summary}")
 
+    # 「这次合并是谁做的」按现场证据推（AWK-125）：journal 在就是工具自己合过，
+    # journal 不在就是别人手工合的。与 `--fix-provenance` 共用同一段判断，不抄两份。
+    provenance = merge_provenance_from_evidence(
+        repo, ticket_id, commit, filled_by="record-only", emit=emit, env=env)
+
     payload = {
         "project_id": ticket.get("project_id") or "",
         "ticket_id": ticket_id,
@@ -2300,7 +2476,10 @@ def _record_only_steps(
         "target_branch": target,
         "tests": summary,
         "reviewed_sha": reviewed_sha,
+        "source": provenance["source"],
     }
+    if provenance["note"] is not None:
+        payload["note"] = provenance["note"]
     record_merge_window(
         payload=payload,
         merge_recorder=merge_recorder,
@@ -2542,6 +2721,12 @@ def main(argv, out=None):
         help="只用于「合并已成功、只差记录」的现场：反向判据 → 跑全量测试 → 补合并记录 → 清理；"
         "合并根本没发生的真失败请走正常路径",
     )
+    parser.add_argument(
+        "--fix-provenance",
+        action="store_true",
+        help="只改已有合并记录的 source / note：按现场证据（.data/merge-journal + git reflog）推来源，"
+        "不收调用方自报；commit / reviewed_sha / tests 一律不动",
+    )
     parser.add_argument("--list", action="store_true", help="列出已验收但未合并的工单")
     parser.add_argument("--repo", default=str(REPO))
     parser.add_argument("--db", default=None, help="中心库路径，默认按 center.json 发现")
@@ -2557,6 +2742,19 @@ def main(argv, out=None):
         if not args.ticket:
             emit("没有工单号。用法：python tools/auto_merge.py --ticket AW-xxx")
             return 2
+        if args.fix_provenance:
+            if args.dry_run or args.record_only:
+                emit("--fix-provenance 与 --dry-run / --record-only 不能同时用："
+                     "它只改已有记录，不合并不跑测试。")
+                return 2
+            center, project_id, db = open_center_for_project(repo, args.db, STEP_PROVENANCE)
+            return repair_provenance(
+                repo,
+                args.ticket,
+                ticket_reader=center_ticket_reader(center, project_id),
+                repair_recorder=center_repair_recorder(center),
+                emit=emit,
+            )
         if args.dry_run and args.record_only:
             emit("--dry-run 与 --record-only 不能同时用：一个是「只预演不写」，一个是「不预演只写」。")
             return 2
