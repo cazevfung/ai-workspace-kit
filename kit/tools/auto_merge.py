@@ -2488,7 +2488,12 @@ def _record_only_steps(
         emit=emit,
         ticket_id=ticket_id,
     )
-
+    # 记录写成功之后才清进程记录，顺序不能挪到推来源与写记录之前：AWK-125 让
+    # `--record-only` 靠「journal 在不在」推 `source` / `note`，提前清掉会把
+    # 「工具自己合过」读成「别人手工合的」。与正常路径第 7 步同一口径（AWK-126）。
+    # 测试红那条分支在 `record_merge_window` 之前就抛了，一次也走不到这里：
+    # 那时 journal 必须留着，它是下次唯一还看得出「做到哪一步」的东西。
+    clear_journal(repo, ticket_id, emit)
     cleanup_after_record(repo, ticket_id, branch, emit, env=env)
     emit(f"完成：{ticket_id} 的合并记录已补上（{commit[:12]} → {target}）。")
     return 0

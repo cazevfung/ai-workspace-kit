@@ -1678,6 +1678,63 @@ class RecordOnlyTest(RepoFixture):
         self.assertIn("step=merged", out)
         self.assertIn("source=auto_merge", out)
 
+    def test_record_only_clears_the_journal_after_writing_the_record(self):
+        """补记录成功后 journal 不再存在（AWK-126）——与正常路径第 7 步同一口径。
+
+        现场就是 AWK-122：合并提交已经落在 master、记录还没写，journal 停在
+        `step=merged`。`--record-only` 跑完之后它必须被清掉，否则下一次真断在半路时，
+        谁 `cat` 这份文件都读到一个已经收尾的工单停在 merged。
+
+        这一条同时钉住顺序：`source` 仍按「journal 在不在」推成 `auto_merge`。
+        清 journal 若挪到推来源之前，这里就会变成 `manual`，note 里也会出现
+        「merge-journal/AW-900.json 不存在」。
+        """
+        commit = self.merged_without_record()
+        journal = auto_merge.journal_path(self.repo, self.TICKET)
+        auto_merge.write_journal(self.repo, self.TICKET, {
+            "ticket_id": self.TICKET, "commit": commit, "step": "merged",
+        })
+        self.assertTrue(journal.is_file(), "这个现场得先有停在 merged 的 journal")
+
+        code, out = self.run_merge(record_only=True)
+        self.assertEqual(0, code, out)
+        self.assertFalse(journal.exists(), "记录写成功之后 journal 必须被清掉")
+        self.assertIn("合并进程记录已清", out)
+        # 记录、工作树、分支三样照旧可用：清 journal 不能顺手把清理弄坏。
+        self.assertEqual(1, len(self.records), out)
+        self.assertEqual(commit, self.records[0]["commit"])
+        self.assertEqual("auto_merge", self.records[0]["source"],
+                         "清 journal 必须排在推来源与写记录之后，否则这里会变成 manual")
+        self.assertEqual(commit, self.head(), "--record-only 不许动目标分支")
+        self.assertFalse(self.worktree_dir().exists(), "工作树没清掉")
+        self.assertFalse(self.branch_exists(), "分支没清掉")
+
+    def test_red_tests_keep_the_journal_untouched(self):
+        """测试红那条分支上 journal 原样留着（AWK-126 C3）。
+
+        清 journal 只挂在「本次记录写成功」这一条路径上。测试红时那个文件是下次唯一
+        还看得出「做到哪一步」的东西，既不许删、也不许改一步（连 `rolled-back` 都不标）。
+        """
+        commit = self.merged_without_record()
+        journal = auto_merge.journal_path(self.repo, self.TICKET)
+        auto_merge.write_journal(self.repo, self.TICKET, {
+            "ticket_id": self.TICKET, "commit": commit, "step": "merged",
+        })
+        before = journal.read_text(encoding="utf-8")
+        # 合并之后 master 上再落一个必然红的用例：这就是「收口时测试不过」的现场。
+        self.write("tests/test_bad.py", FAILING)
+        self.commit("red on master")
+
+        code, out = self.run_merge(record_only=True)
+        self.assertEqual(1, code, out)
+        self.assertEqual([], self.records, "红的时侯一条记录都不许写")
+        self.assertTrue(journal.is_file(),
+                        "测试红时 journal 不许清：那是下次唯一看得出做到哪一步的东西")
+        self.assertEqual(before, journal.read_text(encoding="utf-8"),
+                         "journal 内容也不许改（不标记任何 step）")
+        self.assertTrue(self.worktree_dir().is_dir(), "红的时侯不许清场")
+        self.assertTrue(self.branch_exists())
+
     def test_no_journal_means_a_hand_merge_with_evidence_in_the_note(self):
         """没有 journal + reflog 是 `commit (merge)` → 手工合并：source=manual，note 写依据。
 
