@@ -247,7 +247,8 @@ CREATE UNIQUE INDEX active_session ON attempts(session_id)
 | 同上，但事件指向的是**旧提交**（返工后的新提交还没人看过） | `dispatch_review` | 新提交没人看，旧事件不成立 |
 | 同上，但事件时间读不出来 | `dispatch_review`，并在 `stop` 里写一句 | 宁可多派一次，也不要因为一行脏时间把单押住 |
 | 提交已有 `reviews` 行、状态还停在 `awaiting_review` | `nothing` + `reason_code=needs_human` | 状态机慢一步，不是「在飞」；这不是再派的理由 |
-| `review_dispatched` 在飞，池子里另有可领单 / 已验收待合的单 | 照旧 `dispatch_execute` / `merge` | 这条事实**只作「已派」提示**，不进 `BLOCKING_STATES`，不改另外三档的顺位 |
+| `awaiting_review` 在飞（事件还在窗口内或已回落，都一样）、池子里另有可领单 | 不是 `dispatch_execute`；那张可领单仍留在 `candidates.dispatch_execute` 里 | 领走它之前 `claim_ticket` 必报 `DISPATCH_BUSY`，点名的是等验收那张单——「已派」只是提示，挡这一档的是那张单自己在途 |
+| `awaiting_review` 在飞、另有已验收待合的单 | 照旧 `merge` | 合并不走 `claim`，`DISPATCH_BUSY` 管不到它 |
 
 两处必须说清，因为它们在库里的字面很近：
 
