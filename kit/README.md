@@ -40,7 +40,7 @@ echo '{"project_id":"ai-workspace","title":"第一张工单","deliverable":"..."
 | `tools/` | 闸门：`work_gate`（没工单不许提交）、`doc_gate`（计划格式）、`close_gate`（一轮怎么算完）、`auto_merge`（验收后合并）、`intake_gate`（交接包）、`claims_gate`（文档里的数复算）、`ref_gate`（引用与锚点）、`check_eol`（行尾自检）、`pool_report`（给空判据单记一笔「已经点名报过」）、`run_tests`（唯一验证入口）、`add_project`（把业务仓库写配置并指向 `.githooks`） |
 | `.agents/skills/` | 工作区技能：`prd-authoring` / `pdsa-workflow` / `ticket-dispatch` / `plan-gate` / `skill-routing` / `bootstrap-workspace` |
 | `docs/` | 协议与判据：`protocol`、`closing`、`probe`、`intake`、`skill-loading` |
-| `PRD/` `tasks/` | 需求与本轮目标；进度以中心库为准，不另维护 Markdown 进度 |
+| `PRD/` `tasks/` | 需求与本轮目标；`tasks/` 装出来是起步模板四件（`progress.md`、`round.md`、`rounds.md`、`plan-001-启动.md`），套件自己的计划与轮次账本在仓库根的 `tasks/`；进度以中心库为准，不另维护 Markdown 进度 |
 
 `.agents/skills/` 里的技能同时装在用户级目录 `~/.agents/skills/`，因此在任何项目里都能被 agent 读到。
 
