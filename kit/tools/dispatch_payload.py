@@ -17,6 +17,7 @@ icon 不能用、这次不要贴 PSD」这种现场；把整条消息交给机�
 （判据 C4 就是拦「生成器保证 Why 有效」这种话）。
 
     python {{WORKSPACE}}/tools/dispatch_payload.py --ticket AW-111 --context .data/untracked/AW-111/context.md
+    python {{WORKSPACE}}/tools/dispatch_payload.py --ticket AW-111 --context <文件> --brief .data/untracked/briefs/<slug>/brief.md
     python {{WORKSPACE}}/tools/dispatch_payload.py --ticket AW-111 --context <文件> --json   # 给机器读
 
 stdout 的形状（骨架段五行 + 自动生成段 + 分隔线 + 现场段原文）：
@@ -60,6 +61,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import brief_gate
 from notice_payload import (
     PayloadError,
     default_ticket_db,
@@ -259,11 +261,52 @@ def render_skeleton(ticket, project_root, repo_kind):
         f"回执怎么发：python {{WORKSPACE}}/tools/receipt_payload.py --ticket {ticket_id} "
         f"打印 send_to_session 的完整 args；target_session_id 不能省，"
         f"send_to_session 要经 cindy_helper 的 call_tool 调",
+        f"不确定怎么回问：遇到实质歧义先读 brief/PRD/代码仍不能定，用 `send_to_session` "
+        f"给本消息的协调会话 id（owner）发消息回问（写清工单号、问题、2–4 个选项与后果、"
+        f"已查事实/文件行、建议默认与影响），然后结束本轮；工单保持 running。"
+        f"`ask_ticket` 仅可选记录，只在需要置 blocked 且 owner 能 `answer_ticket` 时用",
     ]
 
 
 CONTEXT_SEPARATOR = "--- 现场段（派单人写的，不是库里的字段） ---"
 AUTO_SEPARATOR = "--- 自动生成：PRD 引用与相关单（不是协调会话手写） ---"
+BRIEF_SEPARATOR = "--- 方案简报（自动注入，不是协调会话手写） ---"
+BRIEF_INJECT_SECTIONS = ("用户原话与真实目标", "边界与不做什么、风险", "执行包与顺序")
+
+
+def load_brief(brief_arg):
+    """读取并校验 --brief 指定的简报；未传返回 None，不合格报 PayloadError。"""
+    if not brief_arg:
+        return None
+    path = Path(brief_arg)
+    if not path.is_file():
+        raise PayloadError(f"--brief 文件不存在或不可读：{brief_arg}")
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as exc:
+        raise PayloadError(
+            f"--brief 文件读不出来：{brief_arg}（{type(exc).__name__}: {exc}）"
+        ) from exc
+    _sections, problems = brief_gate.validate(text)
+    if problems:
+        raise PayloadError(
+            f"--brief 简报结构不合格：{brief_arg}：" + "；".join(problems)
+        )
+    blocks = brief_gate.section_blocks(text)
+    for name in BRIEF_INJECT_SECTIONS:
+        if name not in blocks:
+            raise PayloadError(f"--brief 简报缺少可注入的一节：{name}")
+    return {"display_path": str(brief_arg), "sections": blocks}
+
+
+def render_brief(brief):
+    """方案简报自动段：路径 + §1 / §4 / §5 的标题与正文原文。"""
+    lines = [BRIEF_SEPARATOR, f"brief_path：{brief['display_path']}"]
+    for name in BRIEF_INJECT_SECTIONS:
+        block = brief["sections"][name]
+        lines.append(block["heading"])
+        lines.append(block["body"])
+    return lines
 
 # 与 task_center 的 prd_refs 校验同一套口径：格式、文件名里的 PRD 编号、定义行。
 PRD_REF_PATTERN = re.compile(r"^PRD-(\d{3})#(R|AC)(\d{2})$")
@@ -451,7 +494,7 @@ def render(ticket, project_root, repo_kind, raw_context, auto_lines):
     return skeleton + auto_lines + [CONTEXT_SEPARATOR, raw_context.rstrip("\n")]
 
 
-def build(db_path, ticket_id, project_id, context_path):
+def build(db_path, ticket_id, project_id, context_path, brief_path=None):
     """把骨架段与现场段算出来；任何一处不满足都抛 `PayloadError`，不返回半条。"""
     if not ticket_id:
         raise PayloadError("必须先给工单号：--ticket <单号>")
@@ -471,6 +514,7 @@ def build(db_path, ticket_id, project_id, context_path):
     except (OSError, UnicodeDecodeError) as exc:
         raise PayloadError(f"--context 文件读不出来：{context_path}（{exc}）") from exc
     sections = check_context(raw)
+    brief = load_brief(brief_path)
 
     conn, how = read_only(db_path)
     try:
@@ -500,8 +544,10 @@ def build(db_path, ticket_id, project_id, context_path):
 
     repo_kind = repo_kind_of(project_root)
     auto_lines = render_auto(prd_path, version_line, entries, links, merged)
+    if brief is not None:
+        auto_lines = auto_lines + render_brief(brief)
     lines = render(ticket, project_root, repo_kind, raw, auto_lines)
-    return {
+    payload = {
         "ticket": ticket_id,
         "project_id": ticket["project_id"],
         "project_root": project_root,
@@ -522,6 +568,10 @@ def build(db_path, ticket_id, project_id, context_path):
         "lines": lines,
         "read_mode": how,
     }
+    if brief is not None:
+        payload["brief_path"] = brief["display_path"]
+        payload["brief_sections"] = brief["sections"]
+    return payload
 
 
 def main(argv=None):
@@ -541,12 +591,14 @@ def main(argv=None):
     parser.add_argument("--project", default=None, help="项目标签；默认按工单号反查")
     parser.add_argument("--db", default=None,
                         help="中心库路径（默认主检出那份；在 .worktrees/<工单号>/ 里跑也能找到）")
+    parser.add_argument("--brief", default=None,
+                        help="方案简报文件；传入后自动在自动段注入路径与 §1/§4/§5 原文")
     parser.add_argument("--json", action="store_true", help="输出一段 JSON，给机器读")
     args = parser.parse_args(argv)
 
     db_path = Path(args.db) if args.db else default_ticket_db()
     try:
-        payload = build(db_path, args.ticket, args.project, args.context)
+        payload = build(db_path, args.ticket, args.project, args.context, args.brief)
     except PayloadError as exc:
         # 只写 stderr：stdout 空着，才不会有人把半条消息贴出去。
         print(f"错误：{exc}", file=sys.stderr)

@@ -1,5 +1,45 @@
 # 更新记录
 
+## 0.7.1（2026-12-17）
+
+2026-12-17 发布。**这一版把套件从 0.7.0 同步到 `D:/AI工作区` 当前 master（`956d7db`，R-032 已收尾），带来工作法 v2 的入口：六节方案简报闸门 `brief_gate.py`、回问入参 `question_payload.py`、`dispatch_payload.py` / `start_ticket.py` 的 brief 注入与回问提示；同时逐件对齐 `KEEP_AS_IS`，保住套件独有适配。**
+
+同步只读原工作区，不碰它的任何字节；跑完后自动脱敏，再逐件核对套件独有文件，最后在仓库检出与源码包两种口径下跑全量测试与安装核验。
+
+### 同步了什么
+
+在套件根跑 `python maintainer/sync_from_origin.py --origin D:/AI工作区`（退出码 0）。同步脚本打印的九项文件数：
+
+- 框架代码：`task_center` 7 个文件、`tools` 56 个、`tests` 40 个、`examples` 2 个；
+- 文档与钩子：`docs` 10 个、`.githooks` 1 个；
+- 技能：`skills/generic` 119 个文件（22 个通用技能）、`skills/workspace` 43 个文件（7 个工作区技能）；
+- 设计史：`design/PRD` 19 个文件；套件自有的 `kit/PRD/` 8 份、`kit/tasks/` 起步模板 4 件与 `panel/` 没有动。
+- 同步后的自动脱敏报告命中 11 个文件；`python maintainer/redact_for_public.py --check` 退出码 0。
+
+这次新同步进来的文件有 `kit/tools/brief_gate.py`、`kit/tools/test_brief_gate.py`、`kit/tools/question_payload.py`、`kit/tools/test_question_payload.py`、`kit/docs/brief-template.md`、`kit/docs/briefs.md`；更新的有 `kit/tools/dispatch_payload.py`（`--brief` 注入简报路径与 §1 / §4 / §5 原文，派单骨架新增回问指令）、`kit/tools/start_ticket.py`（`--brief` 先校验并打印简报路径与 §1 / §5，开工输出新增回问提示）、`kit/tools/test_dispatch_payload.py`、`kit/tools/test_start_ticket.py`、`design/AGENTS.md.origin`、`design/PRD/PRD-001-Cindy会话工作体系.md`、`design/PRD/PRD-005-决策通道.md`、`skills/workspace/ticket-dispatch/SKILL.md`。对外可见的能力就是这套工作法 v2 入口：非平凡目标先写六节方案简报并过 `brief_gate.py`；派单与开工可带 brief 注入；执行会话遇实质歧义默认用 `send_to_session` 给 owner 母会话回问，`question_payload.py` 生成完整入参，`ask_ticket` 仅在需要 `blocked` 时可选记录；`start_ticket.py` 还会打印回问提示与 `running` 口径。
+
+### KEEP_AS_IS 怎么收口
+
+`KEEP_AS_IS` 共 18 条。用 `git diff cd9d900..956d7db` 逐件核过原工作区在 R-032 的改动：只有 `tools/test_start_ticket.py` 有变化（+111 / -1 行，新增 `BriefOption` 与 `ReturnHint` 等 112 行用例覆盖），已把新用例完整合进套件版并保留按 `{{WORKSPACE}}` 字面量断言回执命令的适配；其余 17 份在 R-032 没有改动，保持套件版不动：
+
+- `kit/tools/auto_merge.py`、`kit/tools/work_gate.py`、`kit/tools/next_action.py`、`kit/task_center/__main__.py`、`kit/task_center/core.py`：保留套件独有的三层测试命令解析、中心库发现、`awaiting_review` 派单闸门、`INPUT_UNREADABLE`、`repair_merge_provenance` 与 `revise_ticket` 保留原判据语义。
+- `kit/docs/无人值守派单.md`、`kit/docs/closing.md`、`kit/docs/protocol.md`：保留 AWK-127 的 §3 / §4 判据与 §11 变更记录、套件自己的轮次与收尾说明、schema 面说明与发布类工单提交落点；工作区 R-032 对本文件没有改动，未整份覆盖。
+- `kit/tools/test_eol_check.py`、`kit/tools/test_work_gate.py`、`kit/tools/test_auto_merge.py`、`kit/tools/test_auto_merge_gates.py`、`kit/tools/test_auto_merge_zones.py`、`kit/tools/test_next_action.py`、`kit/tests/test_merge.py`、`kit/tests/test_revise_semantics.py`：保留非 git 工作树 skip 与 AWK-125/126/128 的套件独有用例。
+- 新同步的 `kit/tools/test_brief_gate.py` 里 `test_real_dogfood_brief_passes` 依赖原工作区 `.data/untracked/briefs/lead-brief-v2/brief.md`，套件仓库不发这份 `.data` 文件，按前提不成立写明原因与补法后 skip；其余新用例（brief_gate / question_payload / dispatch_payload / start_ticket）都真实执行。
+- 同步后再次运行 `python maintainer/sync_from_origin.py --origin D:/AI工作区` 得到同一棵树（幂等）；`install.py` 的 `copy_tree` 跳过 `.data` / `.worktrees` / `.git` 的 AWK-129 修复未动。
+
+### 用例数与闸门
+
+**本机仓库（git 检出）**：`python tools/run_tests.py` 汇总 `tests/ 423 OK；tools/ 862 OK | 合计 1285 项`，末行 `结果：全部通过`；3 条 skip（`test_brief_gate`、`test_close_gate`、`test_doc_gate` 各 1 条，分别为原工作区 dogfood 简报不在包内与原有前提不成立）。`python verify/verify_install.py` 24/24 项全部 PASS。`python maintainer/redact_for_public.py --check` 退出码 0。
+
+**源码包（非 git 目录）**：把 `dist/ai-workspace-kit-0.7.1-source.zip` 解到非 git 临时目录跑同一条命令，汇总 `tests/ 423 OK；tools/ 862 OK | 合计 1285 项`，末行 `结果：全部通过`；10 条 skip（`test_eol_check` 4 条、`test_doc_gate` 2 条、`test_auto_merge_zones` 1 条、`test_work_gate` 1 条、`test_close_gate` 1 条、`test_brief_gate` 1 条），前提都是该目录不是 git 工作树、对应的暂存区前提不成立或 dogfood 简报不在包内，没有删断言或迁就环境。
+
+### 发布件
+
+- `VERSION` 与 `plugin/draft/ghost.json` 的 `version` 都改为 `0.7.1`；`CHANGELOG.md`、`README.md` 与 `README.en.md` 同步更新到 0.7.1 的版本、用例数与新增能力（brief_gate、question_payload、brief 注入、工作法 v2 入口）。
+- `dist/` 只剩 `ai-workspace-kit-0.7.1.cindy`（`python tools/pack_plugin.py` 打出，旧 `ai-workspace-kit-0.7.0.cindy` 已用 `git rm` 删除）与 `ai-workspace-kit-0.7.1-source.zip`（`git archive --format=zip --prefix=ai-workspace-kit-0.7.1/ HEAD` 生成，正式发布时协调会话从 `v0.7.1` tag 的树重生成）。
+- `v0.5.0` / `v0.5.1` / `v0.5.2` / `v0.6.0` / `v0.7.0` 已发 tag 与 Release 都没动；本单只交 `ticket/AWK-130` 分支，不 push、不合并 master、不打 `v0.7.1` tag、不建 GitHub Release（由协调会话在独立验收通过后做）。
+
 ## 0.7.0（2026-12-17）
 
 2026-12-17 发布。**这一版把套件从 0.6.0（schema 16）同步到 `D:/AI工作区` 当前 master（`cd9d900`，R-031，schema 17），并把 `KEEP_AS_IS` 的套件独有文件逐件对齐到最新工作区语义。**

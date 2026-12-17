@@ -67,6 +67,35 @@ PRD_CONTENT = """# PRD-001：测试用需求文档
 正文里顺带提到 PRD-001#AC99 不算定义行。
 """
 
+BRIEF_CONTENT = """# 方案简报：派单注入测试
+
+## 1. 用户原话与真实目标
+
+目标句子：派单消息自动注入简报的成功判据，不再只留聊天里。
+
+## 2. 现状事实与证据
+
+现状句子：dispatch_payload 目前只装配 PRD 引用与现场段。
+
+## 3. 备选方案与取舍
+
+选方案 A：注入原文，不选只给路径。
+
+## 4. 边界与不做什么、风险
+
+边界句子：不改文档与任务中心，风险是注入内容过长。
+
+## 5. 执行包与顺序
+
+| 包名 | 对应结果与成功判据 | 写域 | 依赖 |
+| --- | --- | --- | --- |
+| E1 | 注入段含路径与三节原文 | tools/dispatch_payload.py | 无 |
+
+## 6. 未决与默认值
+
+默认句子：未传 --brief 时保持旧输出。
+"""
+
 GOOD_CONTEXT = """# AW-111 派单现场
 
 Why：上一轮把 icon 的位置改了又改，这一单要在动代码之前先把落点定死，否则返工三次仍会撞同一个位置。
@@ -135,6 +164,8 @@ class Fixture(unittest.TestCase):
         prd_file.write_text(PRD_CONTENT, encoding="utf-8")
         self.context_path = self.root / "context.md"
         self.write_context(GOOD_CONTEXT)
+        self.brief_path = self.root / "brief.md"
+        self.brief_path.write_text(BRIEF_CONTENT, encoding="utf-8")
         self.conn = create_db(self.db_path)
         self.addCleanup(self._temp.cleanup)
 
@@ -145,6 +176,9 @@ class Fixture(unittest.TestCase):
 
     def write_context(self, text):
         self.context_path.write_text(text, encoding="utf-8")
+
+    def write_brief(self, text):
+        self.brief_path.write_text(text, encoding="utf-8")
 
     def add_project(self, root=None):
         self.conn.execute(
@@ -266,6 +300,13 @@ class Prints(Fixture):
         self.assertIn(TICKET, lines[0])
         self.assertIn(self.shown_root(), lines[0])
 
+        # 回问提示：跟在原有五行之后，不改变前五行的语义与位置。
+        self.assertTrue(lines[5].startswith("不确定怎么回问："), lines[5])
+        self.assertIn("send_to_session", lines[5])
+        self.assertIn("ask_ticket", lines[5])
+        self.assertIn("answer_ticket", lines[5])
+        self.assertIn("running", lines[5])
+
         # 分隔线之后就是现场段原文：一字不改。
         self.assertIn(SEPARATOR, lines)
         tail = out.split(SEPARATOR, 1)[1].strip("\n")
@@ -282,6 +323,20 @@ class Prints(Fixture):
                          "`receipt_payload` 与 `record_notice` 的参数与语义一个字不动",
                          "骨架段五行 + 现场段文件校验"):
             self.assertIn(sentence, out)
+
+    def test_brief_hint_present_and_old_five_lines_unchanged(self):
+        """新增的第 6 行只加回问提示：前五行仍是骨架原样，且不含会过期的 attempt id。"""
+        self.add_project()
+        self.make_git_root()
+        self.add_ticket()
+        self.add_attempt()
+        _, out, _ = self.run_tool()
+        lines = self.lines(out)
+        for label, line in zip(SKELETON_LABELS, lines[:5]):
+            self.assertTrue(line.startswith(label), f"缺「{label}」这一行：{line}")
+        self.assertIn("回问", lines[5])
+        self.assertIn("不确定怎么回问", lines[5])
+        self.assertNotIn(ATTEMPT, lines[5])
 
     def test_no_expiring_values_in_the_skeleton(self):
         """骨架只写指针——attempt id 不进正文（它几小时内就会过期）。"""
@@ -312,6 +367,84 @@ class Prints(Fixture):
         self.assertIn(AUTO_SEPARATOR, payload["auto_generated"][0])
         self.assertEqual("PRD-001#AC18", payload["prd_ref_entries"][0]["ref"])
         self.assertIn("版本：0.13", payload["prd_version_line"])
+
+
+class BriefInjection(Fixture):
+    def test_brief_injection_contains_path_and_three_sections_verbatim(self):
+        self.add_project()
+        self.make_git_root()
+        self.add_ticket()
+        self.add_attempt()
+        code, out, err = self.run_tool("--brief", str(self.brief_path))
+        self.assertEqual(0, code, err)
+        self.assertIn("方案简报", out)
+        self.assertIn(str(self.brief_path), out)
+        for heading in ("## 1. 用户原话与真实目标", "## 4. 边界与不做什么、风险",
+                        "## 5. 执行包与顺序"):
+            self.assertIn(heading, out)
+        for sentence in ("目标句子：派单消息自动注入简报的成功判据",
+                         "边界句子：不改文档与任务中心",
+                         "| E1 | 注入段含路径与三节原文 | tools/dispatch_payload.py | 无 |"):
+            self.assertIn(sentence, out)
+        # 严格按位置：自动生成段之后、现场段之前。
+        self.assertLess(out.index(AUTO_SEPARATOR), out.index("方案简报"))
+        self.assertLess(out.index("方案简报"), out.index(SEPARATOR))
+        tail = out.split(SEPARATOR, 1)[1].strip("\n")
+        self.assertEqual(GOOD_CONTEXT.rstrip("\n"), tail)
+
+    def test_brief_json_exposes_path_and_sections(self):
+        self.add_project()
+        self.make_git_root()
+        self.add_ticket()
+        self.add_attempt()
+        code, out, err = self.run_tool("--brief", str(self.brief_path), "--json")
+        self.assertEqual(0, code, err)
+        payload = json.loads(out)
+        self.assertEqual(str(self.brief_path), payload["brief_path"])
+        self.assertEqual("用户原话与真实目标", list(payload["brief_sections"])[0])
+        self.assertIn("成功判据", payload["brief_sections"]["用户原话与真实目标"]["body"])
+        self.assertTrue(any("方案简报" in line for line in payload["auto_generated"]))
+
+    def test_missing_brief_file_refuses_with_zero_stdout(self):
+        self.add_project()
+        self.make_git_root()
+        self.add_ticket()
+        self.add_attempt()
+        missing = self.root / "no-such-brief.md"
+        code, out, err = self.run_tool("--brief", str(missing))
+        self.assertEqual(2, code)
+        self.assertEqual("", out, "缺 brief 时 stdout 一个字节都不许有")
+        self.assertIn("no-such-brief.md", err)
+        self.assertIn("不存在", err)
+
+    def test_bad_brief_refuses_with_zero_stdout(self):
+        self.add_project()
+        self.make_git_root()
+        self.add_ticket()
+        self.add_attempt()
+        self.write_brief(BRIEF_CONTENT.replace(
+            "| 包名 | 对应结果与成功判据 | 写域 | 依赖 |\n"
+            "| --- | --- | --- | --- |\n"
+            "| E1 | 注入段含路径与三节原文 | tools/dispatch_payload.py | 无 |",
+            "这一节只写一句说明，没有四栏执行包。",
+        ))
+        code, out, err = self.run_tool("--brief", str(self.brief_path))
+        self.assertEqual(2, code)
+        self.assertEqual("", out, "坏 brief 时 stdout 一个字节都不许有")
+        self.assertIn("不合格", err)
+        self.assertIn("执行包与顺序", err)
+
+    def test_without_brief_keeps_old_output_shape(self):
+        self.add_project()
+        self.make_git_root()
+        self.add_ticket()
+        self.add_attempt()
+        code, out, err = self.run_tool()
+        self.assertEqual(0, code, err)
+        self.assertNotIn("方案简报", out)
+        code, out, err = self.run_tool("--json")
+        self.assertEqual(0, code, err)
+        self.assertNotIn("brief_path", json.loads(out))
 
 
 class AutoSection(Fixture):

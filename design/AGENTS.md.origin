@@ -6,6 +6,13 @@
 
 **动手先开工单。** 要改任何东西（代码、PRD、skill、文档）先 `python tools/work_gate.py --list` 看自己有没有活跃尝试；没有就 `create_ticket` → `claim_ticket` → `bind_session`。只读问答不需要工单。这一步以前靠记性好，现在两个仓库的 commit 钩子会拦。改了东西要在 `ticket/<工单号>` 分支上，见「分支与合并」。
 
+0. **非平凡目标先写方案简报，再开单。** 面向用户的主理会话在开第一张工单前，必须先读项目仓库、PRD、历史决策与验收记录，写出六节方案简报（路径 `.data/untracked/briefs/<slug>/brief.md`，模板 `docs/brief-template.md`），跑 `python tools/brief_gate.py <brief.md>` 过闸，再决定开不开单、拆几张；一行 typo 这类小改可跳过，并在简报或交付物里写一句原因。
+
+**新需求先对账再开单。** 用户追加新需求或改方向时，先更新对应简报（成功判据 / 边界 / 第 5 节包）并在末尾「变更与对账记录」写一行，再扫相关 `planned` / `ready` / 在途单逐张裁决（保留 / 修订 / 合并 / 取消 / 新增），最后才决定是否开单；工单按可独立验收的结果包开，不按功能点或子步骤拆单。细则见 PRD-001 §17（`PRD/PRD-001-Cindy会话工作体系.md`）。
+
+**先落盘再开单，聊天不是执行上下文。** 母会话在对话里给出的结论、取舍、边界、成功判据，必须先写进简报对应节或末尾「变更与对账记录」并过 `python tools/brief_gate.py <brief.md>`，之后才能开单、领取、修订或派单；给用户的回复只是简报的摘要，结论变更先更新简报再 revise / 通知，禁止先排单后补结论。拿掉聊天，只看简报 + 工单 criteria + 派单现场段（含 brief 注入），新执行会话要能复述为什么做、做成什么算成、不做什么；不能就不开单。细则见 PRD-001 §18。
+
+**子任务不确定默认用 `send_to_session` 给 owner 母会话发消息回问（`ask_ticket` 仅可选记录）。** 执行会话开工先读简报与项目规范、写含已知/未知的 3–7 步 outline 并过三问自检；遇到判据、边界、取舍或用户可见行为的实质歧义（含跨项目与规范冲突）不猜、不用同步提问卡，默认用 `send_to_session` 直接给 owner 母会话发消息（工单号、问题、2–4 个选项与后果、已查事实/文件行、建议默认与影响），然后结束本轮（工单保持 running）；母会话在简报成功判据/边界/§6 默认值范围内直接消息回复指引（必要时补进 brief 变更与对账记录）。`ask_ticket` 只在需要置 blocked 且 owner 能 `answer_ticket` 时可选使用：blocked 期间不能 submit_result，owner 必须 `answer_ticket`（引用 brief 依据）才回 running，唤回消息可只带 `question_id`；超出简报范围先请用户拍板。细则见 PRD-001 §18。
 1. 读 `README.md` 了解当前阶段，再读**与本次任务相关的**那份 PRD。现在并列三份，不再有“最新 PRD”这回事：`PRD-001` 是工单体系本体，`PRD-002` 是候选层的推导与演练，`PRD-003` 是全局定位与派发入口（定位规则以它为准）。
 2. 动手改工单状态之前，读 `docs/protocol.md`——调用顺序和错误码在那里，不在本文件。
 3. 不确定某件事属于哪个项目时，跑 `python -m task_center.probe --roots <目录> --db <库> --explain`。它只给候选，不给你答案。
@@ -36,11 +43,12 @@
 
 **合并提交是唯一例外**：合并发生在验收之后，那一刻工单已经是 `done`。所以当仓库里存在未结束的合并（`MERGE_HEAD`）且工单是 `done`、还没有合并记录时，闸门放行并输出「合并提交：<工单号>」。普通提交的规则一字不变；已记过合并的工单再出现合并提交会被拦。
 
-**五，派发就是新开一个会话。** 协调会话 claim 之后，执行这张工单的必须是另一个会话：`claim_ticket` 时把自己的标识写成 `coordinator_session_id`，再用同一个标识 `bind_session` 会被拒（`SELF_DISPATCH`），工单停在 `dispatching`。载体按优先级选，不是任选一种独立上下文：
+**五，派发就是把工单交给另一个会话。** 协调会话 claim 之后，执行这张工单的必须是另一个会话：`claim_ticket` 时把自己的标识写成 `coordinator_session_id`，再用同一个标识 `bind_session` 会被拒（`SELF_DISPATCH`），工单停在 `dispatching`。载体按优先级选，不是任选一种独立上下文：
 
-1. **项目普通会话**（默认）：`cindy_helper` 的 `send_to_session` **不传** `target_session_id` 即新建任务，指定 `project_path` 与 `title`。新会话进入该项目的会话列表，能点开、能追问、能自己 `submit_result`。
-2. **一次性独立上下文子任务**：只有宿主确实没有「新建项目会话」的能力时才用，并且在 `submit_result` 的 `evidence` 里写明「载体是一次性子任务，无法追问」——让人知道后面没有可追问的对象。
-3. **两者都没有**：停下来告诉人。不许协调会话自己动手写成果、再自己提交。
+1. **复用既有执行会话（优先）**：同 Epic 或同领域连续执行包，若存在空闲且写域不冲突的既有执行会话，优先用 `cindy_helper` 的 `send_to_session` **带 `target_session_id`** 复用它继续（该会话自己跑 `start_ticket.py` 绑定新 attempt）。
+2. **新建项目普通会话**：无合适已有会话、需要并行或需要隔离上下文时，`cindy_helper` 的 `send_to_session` **不传** `target_session_id` 即新建任务，指定 `project_path` 与 `title`。新会话进入该项目的会话列表，能点开、能追问、能自己 `submit_result`。
+3. **一次性独立上下文子任务**：只有宿主确实没有「新建项目会话」的能力时才用，并且在 `submit_result` 的 `evidence` 里写明「载体是一次性子任务，无法追问」——让人知道后面没有可追问的对象。
+4. **以上都没有**：停下来告诉人。不许协调会话自己动手写成果、再自己提交。
 
 **执行会话开工第一步（主路径）：** 先用 `cindy_helper` 的 `call_tool` 调 `get_current_session_id` 自取自己的 session id（原样用，不许拼、不缩写、不从路径猜），再用下面这一条命令完成只读核对、幂等 `bind_session`、建或复用 `.worktrees/<单号>` 与 `ticket/<单号>` 分支，并打印 criteria、`prd_refs` 条目原文与回执命令：
 

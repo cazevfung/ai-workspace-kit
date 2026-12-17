@@ -1,8 +1,8 @@
 # PRD-001：基于 Cindy 对话框的 AI 工作体系
 
-- 状态：总体方向与集中工单方案已获用户认可，按阶段推进；本机工单核心与项目候选层已实现并测试，真实会话适配未开始。0.12 只把「回执的收件人是谁、他不在时怎么办、谁有权收尾」定下来：收件人 = 当前 owner、`claim` 之后由派单器接替到常驻会话、`answer_ticket` 与 `record_notice` 同一把尺，并追加 AC15 / AC16 与文末变更记录一行；0.13 追加「派单上下文与 PRD 引用」：工单可选 `prd_refs`、`dispatch_payload.py` 自动装配 PRD 条目与相关单摘要、`tools/start_ticket.py` 一条命令启动需求，并追加 AC17 / AC18 / AC19；0.14 只回填 AC17–AC19 的状态与证据
-版本：0.14
-日期：2026-12-16
+- 状态：总体方向与集中工单方案已获用户认可，按阶段推进；本机工单核心与项目候选层已实现并测试，真实会话适配未开始。0.12 只把「回执的收件人是谁、他不在时怎么办、谁有权收尾」定下来：收件人 = 当前 owner、`claim` 之后由派单器接替到常驻会话、`answer_ticket` 与 `record_notice` 同一把尺，并追加 AC15 / AC16 与文末变更记录一行；0.13 追加「派单上下文与 PRD 引用」：工单可选 `prd_refs`、`dispatch_payload.py` 自动装配 PRD 条目与相关单摘要、`tools/start_ticket.py` 一条命令启动需求，并追加 AC17 / AC18 / AC19；0.14 只回填 AC17–AC19 的状态与证据；0.15 新增 §16「主理会话与方案简报」：主理会话角色、六节方案简报、简报路径与 `brief_gate` 闸门，§12 追加 AC20–AC22，只增不改既有条文与 AC01–AC19；0.16 在 §16 追加拆解规则、验收分档、执行前 outline 与 brief 注入、会话复用四节，§12 追加 AC23–AC25，并同步 `docs/brief-template.md`、`docs/briefs.md`、`AGENTS.md` 与 `ticket-dispatch` SKILL（工具实现另单）；0.17 新增 §17「需求变更与计划对账」：活简报与变更记录、对账五步与六类变化处置、结果包工单粒度、planned 池治理，§12 追加 AC26–AC28，并同步 `docs/brief-template.md`、`docs/briefs.md`、`AGENTS.md` 与 `ticket-dispatch` SKILL（只增不改旧条文）；0.18 新增 §18「上下文落盘与子任务问答」：先落盘再开单（聊天不是执行上下文）、子任务开工自检与默认用 `send_to_session` 消息回问 owner 母会话（`ask_ticket` 仅可选记录，含 blocked 期间不能 submit_result 与 owner 必须 answer_ticket 才回 running 的限制）、母会话指引边界与跨项目自检，§12 追加 AC29–AC31，并同步 `docs/briefs.md`、`AGENTS.md` 与 `ticket-dispatch` SKILL（只增不改旧条文）；0.19 回填 §12 AC20–AC31 状态与证据（AC20–AC29 已验证、AC30/AC31 部分验证，保留原反例）并落盘 `tasks/pilot-R-032-observations.md` 试点观测记录，只改头部与这 12 行，不改正文与 AC01–AC19
+版本：0.19
+日期：2026-12-17
 - 所属项目：{{WORKSPACE}}
 - 当前实施范围：先建设和测试本机工单核心，再接入真实 Cindy 会话。不开启定时自动化，不修改其他业务项目。
 
@@ -252,6 +252,18 @@ session 状态和工单状态必须区分：会话运行结束不代表成果已
 | AC17 | 工单 `prd_refs` 校验可判：在副本库 `create_ticket` 传合法引用（如 `PRD-001#AC17`、且 `prd_path` 匹配）回显成功；传不存在的条目（如 `PRD-001#AC99`）、PRD 编号与 `prd_path` 不匹配、格式错误或重复引用时报 `INVALID_PRD_REF` 且一行不写 | 已验证 | 证据：AW-194（review `<session-id>` accept、合并 `0a6f32c43239`）新增 `tests/test_prd_refs.py` 11 项，全量测试 `tests/ 416 OK；tools/ 673 OK` 合计 1089 项，见 `tasks/closing-R-030.md` §2。反例：非法引用被收下，或拒绝时的错误码不是 `INVALID_PRD_REF` |
 | AC18 | `dispatch_payload.py` 自动装配与失败闸门可判：带 `prd_refs` 的单输出里含 PRD 版本行与条目原文、`ticket_links` 相关单摘要，且自动段标明是自动生成；空 `prd_refs` 或解析不到时非零退出、stdout 零字节、stderr 点名 `PRD_REFS_MISSING` 或 `PRD_REF_NOT_FOUND` | 已验证 | 证据：AW-195（review `<session-id>` accept、合并 `bcac56715758`）新增 `tools/test_dispatch_payload.py` 25 项，见 `tasks/closing-R-030.md` §2。反例：输出只有手写现场段没有自动段；或解析失败仍打印半条消息 |
 | AC19 | `tools/start_ticket.py` 可判：带合法 ticket 与 session-id 运行后，回执里的尝试已绑定该 session、`.worktrees/<单号>` 存在、criteria 与 `prd_refs` 条目已打印；重复运行幂等；工单/尝试状态不对时非零退出且状态不变 | 已验证 | 证据：AW-196（review `<session-id>` accept、合并 `a998997d7143`）新增 `tools/test_start_ticket.py` 10 项，见 `tasks/closing-R-030.md` §2。反例：脚本跳过 `bind_session` 仍返回 0，或重复运行建出第二个工作树 |
+| AC20 | 主理会话在非平凡目标开第一张单之前产出可过 `python tools/brief_gate.py <brief.md>` 的六节方案简报（路径 `.data/untracked/briefs/<slug>/brief.md`），六节齐全且正文非空 | 已验证 | 证据：试点方案简报 `.data/untracked/briefs/lead-brief-v2/brief.md` 六节齐全，`python tools/brief_gate.py .data/untracked/briefs/lead-brief-v2/brief.md` 退出 0（闸门通过，六节字数齐全）；简报底座 AW-203 验收通过并合并（review `<session-id>`、merge `fb38a78604d8`）。反例：只写「先思考再开单」口号而没有六节简报，或六节只剩标题、正文为空 |
+| AC21 | `AGENTS.md` 入口与 `docs/briefs.md` 写明「非平凡目标先写方案简报再开单」的默认路径、六节模板位置（`docs/brief-template.md`）与闸门命令（`python tools/brief_gate.py <brief.md>`） | 已验证 | 证据：`AGENTS.md`「进来先做什么」与 `docs/briefs.md` 写明先写方案简报再开单的默认路径、六节模板位置 `docs/brief-template.md` 与闸门命令 `python tools/brief_gate.py <brief.md>`（grep 命中）；AW-203 验收通过并合并（review `<session-id>`、merge `fb38a78604d8`）。反例：入口只有一句「先思考」但没给简报路径、模板或命令 |
+| AC22 | 试点按方案简报开执行包，并留下与旧流程的对照指标记录（至少含目标完成时间、会话/交接数、用户纠正次数、理解/方案类返工比例） | 已验证 | 证据：`tasks/pilot-R-032-observations.md` 已落盘（本单），含四类指标终值与旧流程基线对照：目标完成时间 01:27:30Z–02:20:00Z 约 52.5 分钟（7 张 AW-203–AW-209 全合并）、会话/交接数 7 单新建 5 个会话（执行 18c74e12 复用 AW-205–209 五单、验收 a7890bea 复用 5 次评审/4 单、主理会话直验 2 单）、用户纠正 6 次、理解/方案类返工 0/7（总 reject 1/8=12.5% 为 AW-204 stderr 实现缺陷）。反例：试点只开单不记录对照指标，或把执行包写成与简报无关的清单 |
+| AC23 | 验收分档落地：`SELF_REVIEW` 不变（执行者不能验收自己）；普通单可由主理会话直接做意图验收，`reviewer_session_id` 写主理会话自己且必须重读实际 diff/artifacts 并跑命令；高风险单（schema/数据迁移、安全、跨项目、大范围核心机制、主理会话自己执行过的单）必须另开独立验收会话，且独立验收消息带简报的成功判据与边界；批次/里程碑验收按成功判据做不逐字面挑错 | 已验证 | 证据：规则文本在 PRD-001 §16「验收分档」、`docs/briefs.md` 与 `ticket-dispatch` SKILL；批次/里程碑验收按成功判据做。实单记录：主理会话直验 AW-206（review `<session-id>`、merge `83e774a3485c`）与 AW-208（review `<session-id>`、merge `cbf5dc12cb25`）；独立验收 AW-207（review `<session-id>`、merge `6b5330f45161`）与 AW-209（review `<session-id>`、merge `00dee1a1250e`）。反例：一刀切取消独立验收，或允许执行者自验，或主理会话只看执行者 summary 就 accept |
+| AC24 | 拆解规则与简报 §5 四栏写入 PRD 与模板且可检查：五条规则（对应成功判据、写域列出且重叠合并或串行、按结果边界不按截图/控件切、默认从粗开始、简报可随执行修订留理由）与 §5 每条包固定四栏（`包名 / 对应结果与成功判据 / 写域 / 依赖`）见 PRD-001 §16 与 `docs/brief-template.md`，`docs/briefs.md` 同步 | 已验证 | 证据：`grep -c 「写域」` 命中 PRD-001 §16 与 `docs/brief-template.md` 的四栏模板（包名 / 对应结果与成功判据 / 写域 / 依赖）；试点简报 `lead-brief-v2/brief.md` §5 按四栏列表填写 E1–E7；`tools/brief_gate.py` 已实现 §5 四栏检查并有 16 项测试（AW-207 review `<session-id>`、merge `6b5330f45161`）。反例：按截图/界面控件拆单，或 §5 只写一句话不列写域与依赖 |
+| AC25 | 会话复用与 brief 注入/outline 口径写入规则与入口：同 Epic/同领域优先复用空闲且写域不冲突的既有执行会话（`send_to_session` 带 `target_session_id`，该会话自己 `start_ticket.py` 绑定新 attempt），无合适或需并行/隔离才新建；执行会话执行前读 brief 并写 3–7 步 outline 且提交时引用；`AGENTS.md` 硬规则五、`docs/briefs.md` 与 `ticket-dispatch` SKILL 同步且不丢 `SELF_DISPATCH`、`start_ticket` 与回执 `target_session_id` | 已验证 | 证据：四处文档关键字（`AGENTS.md` 硬规则五、`docs/briefs.md`、`ticket-dispatch` SKILL、PRD-001 §16）命中且保留 `SELF_DISPATCH`、`start_ticket` 与回执 `target_session_id`（AW-205 review `<session-id>`、merge `82ca5ab522ee`）；真实复用：执行会话 `18c74e12` 连续复用 AW-205→AW-209 五单，验收会话 `a7890bea` 复用 5 次评审/4 单；brief 注入已由 `dispatch_payload.py --brief` / `start_ticket.py --brief` 落地（AW-207 merge `6b5330f45161`），AW-208/209 派单消息含自动注入段；`.data/untracked/AW-205..210/outline.md` 含执行前 outline 且被提交 evidence 引用。反例：仍默认每条单新开执行会话，或派单消息不带 brief 与成功判据，或改 AGENTS 时丢掉 `SELF_DISPATCH` / 回执 `target_session_id` |
+| AC26 | 活简报与变更对账记录：每次用户追加新需求或调整方向，先更新对应简报（成功判据 / 边界 / 第 5 节包）并在简报末尾「变更与对账记录」追加一行（日期、用户原话或变化要点、受影响工单、保留/修订/合并/取消/新增的处置与原因）；`docs/brief-template.md` 有该记录可复制模板，`docs/briefs.md` 同步；新单只在写回裁决之后产生 | 已验证 | 证据：`docs/brief-template.md`「变更与对账记录」表头关键字命中；试点简报 `lead-brief-v2/brief.md` 末尾有 4 行对账记录（日期、变化要点、受影响工单 AW-203–AW-208、处置与原因），新单在写回裁决后建立；规则落地 AW-206（review `<session-id>`、merge `83e774a3485c`）与 AW-208（review `<session-id>`、merge `cbf5dc12cb25`）。反例：新方向直接开单不更新简报，或简报一次写死后不再记录变更 |
+| AC27 | 对账五步与六类变化处置 + planned 池治理写入规则与入口：PRD-001 §17、`docs/briefs.md`、`AGENTS.md`「进来先做什么」与 `ticket-dispatch` SKILL 写清五步（归类→扫 brief 与 planned/ready/在途单→逐张裁决→先写回 brief→再派单）、六类变化处置（补充细节不开单、改包结果 `revise_ticket`、改边界或不做 `cancel_ticket` 并处理下游、同写域并入现有包、独立结果才新增、全新目标新写 brief 并对旧单逐张裁决）；`planned` 单必须可追溯某份 brief 的包与成功判据，孤儿单先补来源或取消；`cancel_ticket` 不是硬删、留审计，被取消前置不算满足 `blocked_by`（只有 `done` 算） | 已验证 | 证据：PRD-001 §17、`docs/briefs.md`、`AGENTS.md`「进来先做什么」与 `ticket-dispatch` SKILL 写清对账五步、六类变化处置、cancel_ticket 留审计与 blocked_by 下游处理（AW-206 review `<session-id>`、merge `83e774a3485c`）；一次真实新需求触发对账：`lead-brief-v2/brief.md` 变更与对账记录第 3–4 行记用户指出持续新需求与聊天结论未落盘，裁决 AW-206 新增 §17、AW-207 顺延 brief 注入、AW-208 补上下文规则；planned 池可追溯 brief §5 包与判据，无孤儿单。反例：只加新单不裁决旧单，或把 planned 当事诺不动、孤儿单长期留在池里，或取消前置后不处理下游 |
+| AC28 | 结果包工单粒度：一张工单 = 一个可独立验收的结果包（不是一功能 / 一按钮 / 一接口 / 一张截图），微功能并入现有包，包内子项用执行会话 checklist / outline 拆步骤不把每步升成独立单，默认从粗、拆分阈值沿用 §16，验收判据写结果级与回归级（什么不能坏） | 已验证 | 证据：PRD-001 §17、`docs/briefs.md` 与 `ticket-dispatch` SKILL 写清结果包粒度（AW-206 review `<session-id>`、merge `83e774a3485c`）；本试点 7 张单按可独立验收的结果包开（规则/工具/回填各成包），无按截图或子步骤拆单；判据写结果级+回归级（如 AW-207 要求 run_tests 1131 项全绿且旧测试不破，AW-209 要求 1145 项全绿）。反例：一功能一单、每子步骤开单，或判据只写单点功能存在（如「接口返回 200」「按钮已添加」） |
+| AC29 | 先落盘再开单：母会话在对话里给出的结论、取舍、边界、成功判据先写进 brief 对应节或「变更与对账记录」并过 `brief_gate`，之后才能 `create_ticket` / `claim_ticket` / `revise_ticket` / 派单；给用户的回复只是简报摘要；拿掉聊天，只看 brief + 工单 criteria + 派单现场段（含 brief 注入），新执行会话能复述为什么做、做成什么算成、不做什么；结论变更先更新简报再 revise / 通知 | 已验证 | 证据：PRD-001 §18、`docs/briefs.md` 与 `AGENTS.md` 写清先落盘再开单（AW-208 review `<session-id>`、merge `cbf5dc12cb25`）；试点简报 `lead-brief-v2/brief.md` 有 4 行变更与对账记录，AW-208 与 AW-209 均在更新 brief 之后建立；派单消息已由 `dispatch_payload.py --brief` 自动注入 brief 路径与 §1/§4/§5 原文（AW-207 merge `6b5330f45161`），拿掉聊天仍可复述目标、成功判据与边界。反例：先排单后补结论、关键依据只在聊天里；或只看聊天能讲出目标、brief 里查不到 |
+| AC30 | 子任务不确定时的回问默认走 `send_to_session` 消息直连 owner 母会话：执行会话先读 brief/PRD/代码仍不能定，不得猜、不得用同步提问卡，用 `send_to_session` 给 owner（协调会话，id 来自派单消息与 `tickets.owner_session_id`）发消息，写清工单号、问题、2–4 个选项与后果、已查事实/文件行、建议默认与影响，然后结束本轮；工单保持 `running`，不依赖母会话操作工单或数据库；母会话读原问题与 brief，在成功判据/边界/§6 默认值范围内直接 `send_to_session` 回复指引（必要时补进 brief「变更与对账记录」），答后核对队列不误建新任务；`ask_ticket` 仅作可选记录：只在需要置 `blocked` 且 owner 能 `answer_ticket` 时用，`blocked` 期间不能 `submit_result`、owner 必须 `answer_ticket` 才回 `running`（引用 brief 依据），唤回消息可只带 `question_id`；会改判据/范围/接口先更新 brief、必要时 `revise_ticket` 再答；超 brief 权限先请用户拍板；独立验收不参与答题 | 部分验证 | 证据（部分验证）：规则已写入 PRD-001 §18、`docs/briefs.md`、`AGENTS.md` 与 `ticket-dispatch` SKILL（AW-208 review `<session-id>`、merge `cbf5dc12cb25`）；工具已落地：`dispatch_payload.py` / `start_ticket.py` 回问提示与只读 `tools/question_payload.py` 及 11 项测试（AW-209 review `<session-id>`、merge `00dee1a1250e`）。缺口：尚无真实子任务「send_to_session 消息回问 → 母会话消息回复」样本，也无 ask_ticket→answer_ticket 真实样本，故未升为已验证。反例：把 ask_ticket 写成唯一通道（母会话不操作工单就卡死）；猜答案或用同步提问卡；把答案正文复制进消息成为第二份真相；母会话越权直接决定 brief 之外的事 |
+| AC31 | 跨项目开工自检与提问触发条件：派单消息带 brief 绝对路径与 §1/§4/§5 原文（`dispatch_payload.py --brief` / `start_ticket.py --brief` 注入）、项目根与项目自身 PRD/AGENTS 引用、owner 母会话 id 与「不确定先问 owner」指令；执行会话先读 brief 与项目规范并写 3–7 步 outline（含已知/未知、成功判据、写域、验证、风险），过三问自检（成功判据清楚吗、写域与边界清楚吗、是否有需母会话拍板的歧义）；任一不清且影响结果就回问；跨项目与自身规范冲突 / 实质歧义回问，不猜、不扩范围、不用同步卡片 | 部分验证 | 证据（部分验证）：brief 路径与 §1/§4/§5 自动注入已落地（AW-207 review `<session-id>`、merge `6b5330f45161`）；PRD-001 §18、`docs/briefs.md`、`AGENTS.md` 与 SKILL 写清三问自检、已知/未知 outline、项目规范引用、owner 提示与跨项目冲突先回问（AW-208 review `<session-id>`、merge `cbf5dc12cb25`）；本试点 AW-206–AW-210 outline 含已知/未知。缺口：尚无真实跨项目（业务项目）派单样本，项目自身 PRD/AGENTS 引用与冲突回问未实测，故未升为已验证。反例：只给工单 criteria 不给 brief 与项目规范；或执行会话信息不全仍硬做、遇冲突自行裁量 |
 
 AC01、AC03、AC10 尚未满足，不得据此宣称全流程可用。
 
@@ -299,9 +311,131 @@ AC01、AC03、AC10 尚未满足，不得据此宣称全流程可用。
 2. 用实际会话验证交接、独立验收和恢复，再评估看板及定时自动推进。
 3. AC09 的剩余部分：把进程内两条线程换成两条真实 Cindy 会话，与第 1 条共用适配层。
 
+## 16. 主理会话与方案简报（0.15）
+
+**主理会话**是直接面向用户目标的那条会话，拥有目标、方案简报与集成责任。它在开第一张工单之前先读项目仓库、相关 PRD、历史决策与验收记录，再用一份六节**方案简报**决定这件事要不要拆、怎么拆、先做哪一块；不再照用户一句话 face value 直接开单。
+
+**六节固定为**：① 用户原话与真实目标及成功判据；② 现状事实与证据；③ 备选方案与取舍（至少两个）；④ 边界与不做什么、风险；⑤ 执行包与顺序；⑥ 未决与默认值。每节都必须写出内容，不能只留标题。
+
+**试点期落点与闸门**：简报写到 `.data/untracked/briefs/<slug>/brief.md`（模板见 `docs/brief-template.md`，用法见 `docs/briefs.md`）。开第一张单前必须跑 `python tools/brief_gate.py <brief.md>` 并退出 0。`brief_gate` 只查结构（六节齐全、正文非空、无裸占位），不判语义质量；质量由独立验收和用户看。
+
+**边界**：小目标可不经工单由主理会话在 `.data` 里做调研与简报，但落仓库仍要工单与独立验收。本轮不改 `work_gate` 与 `SELF_DISPATCH`，是否给主理会话 Epic 执行权留到试点后再定。验收按简报里的成功判据与批次里程碑做，不逐字面挑错。
+
+### 拆解规则（0.16）
+
+把目标拆成执行包时按五条规则，并写进简报第 5 节：
+
+1. 每包对应一个可独立验收的结果，且映射到简报「成功判据」中的一条；映射不到成功判据的不单独成包。
+2. 写域明确列出预计改动的文件/模块；两包写域重叠时，必须合并成一包或标明串行顺序，不许并行改同一批文件。
+3. 按结果边界切，不按截图、文件或界面控件切；超过约 8 个文件或 400 行改动，或一个包里含两个无关的用户结果时才拆；小于约 100 行且属于同一结果的并回一包。
+4. 默认从粗开始：一张 Epic 单加内部 checklist 就能做完的不拆多包；只有确实需要并行、写域天然分离或需要不同验收口径时才拆。
+5. 简报第 5 节不是合同：执行中发现两包耦合或某包没有独立价值时，主理会话更新简报，并在变更处留一行修订理由。
+
+第 5 节每条执行包固定写四样：`包名 / 对应结果与成功判据 / 写域 / 依赖`。
+
+### 验收分档（0.16）
+
+- `review_result` 的 `SELF_REVIEW` 不变：只禁止执行过该单的会话担任该单 reviewer，执行者不能验收自己。
+- 普通单可由主理会话直接做意图验收：`reviewer_session_id` 写主理会话自己；必须自己重读实际 diff / artifacts 并跑命令核对，不能只看执行者的总结。
+- 高风险单必须另开独立验收会话：schema/数据迁移、安全、跨项目、大范围核心机制改动，以及主理会话自己执行过的单，都属于高风险。
+- 独立验收会话的消息里必须带简报的成功判据与边界，不只给 criteria；否则它只能逐条对字面、看不到目标。
+- 批次/里程碑验收按简报的成功判据做，不逐字面挑错。
+
+### 执行前 outline 与 brief 注入（0.16）
+
+- 每个执行包开第一张单时，或执行包内下一张单执行前，执行会话必须先读简报：简报路径、成功判据、本包在第 5 节的那一行、边界与「不做什么」随派单消息一起给出（brief 注入）。
+- 执行会话在第一次编辑前写出 3–7 步 outline，每步写清对应的简报成功判据、拟改文件/写域、该步验证方式与已知风险；落在 `.data/untracked/<单号>/outline.md` 或用 plan 工具记录，并在 `submit_result` 的摘要或 evidence 里引用。
+- 这一条不设硬闸门（先记规矩，不拦提交）；后续由 `dispatch_payload.py` 与 `start_ticket.py` 实现 brief 注入，工具实现另开一单。
+
+### 会话复用（派单载体，0.16）
+
+- 同 Epic 或同领域连续执行包，如果存在空闲且写域不冲突的既有执行会话，优先用 `send_to_session(target_session_id=…)` 复用它继续做下一个包；该会话自己跑 `start_ticket.py` 绑定新的 attempt，不需要新开会话。
+- 没有合适的已有会话、需要并行、或需要隔离上下文时才新建执行会话。
+- 既有约束不变：`SELF_DISPATCH` 照旧（协调会话不能 `bind_session` 到自己，执行该单的必须是另一个会话）；独立验收规则不变（高风险单与主理会话自己执行的单仍走独立验收会话）。
+- 这条口径替代此前「每次派发都默认新开会话」的载体默认值；优先级是：可复用的空闲且写域不冲突的既有执行会话 → 新建项目普通会话 → 一次性子任务（需标注）→ 停下问人。
+
+## 17. 需求变更与计划对账（0.17）
+
+用户会持续追加新需求或调整方向。主理会话不能把每句话直接变成一张新单，而要先把它与已有简报、`planned` / `ready` / 在途工单逐张对账，决定保留、修订、合并、取消还是新增，再决定开不开单；工单也不是「一个功能一个单」，而是按可独立验收的结果包来开。
+
+### 活简报与变更记录
+
+- 简报六节结构不变，且在第一个工单之后仍然是该目标的唯一事实源；成功判据、边界、第 5 节执行包以简报当前版本为准。
+- 每次用户追加新需求或调整方向，先更新简报（改成功判据 / 边界 / 第 5 节包），并在简报末尾「变更与对账记录」追加一行：日期、用户原话或变化要点、受影响工单（可写工单号）、处置（保留 / 修订 / 合并 / 取消 / 新增）与原因；旧行不覆盖。
+- 禁止把用户每一句话直接变成一张新单；新单只能在完成对账并把裁决写回简报之后产生。
+
+### 对账五步与六类变化处置
+
+对账固定五步：
+
+1. 归类变化：补充细节 / 改包结果 / 改边界或取消 / 同写域新增 / 独立结果新增 / 全新目标。
+2. 扫相关简报与库里的 `planned` / `ready` / 在途单，逐张对照它服务哪条成功判据、写域是什么、在新方向下还作不作数。
+3. 逐张裁决：保留；用 `revise_ticket` 改交付物 / 判据 / `prd_refs`，判据或范围实质变化时按需 `restart: true`；合并 = 取消拆碎的包并把结果并进一张结果包单；用 `cancel_ticket` 写清原因（如 `superseded by brief vN`）；只有出现独立结果且写域分离才新增。
+4. 先把裁决与理由写回简报「变更与对账记录」。
+5. 再派单或开单。
+
+六类变化的处置：
+
+| 变化类型 | 处置 |
+| --- | --- |
+| 补充细节 / 纠正做法 | 不开新单；把细节补进现有包单的 checklist / outline 或简报正文 |
+| 改包结果 | 用 `revise_ticket` 改现有单的交付物与判据（必要时 `restart: true`），不另开新单 |
+| 改边界或不做 | 用 `cancel_ticket` 取消受影响的单并写原因，同时处理依赖它的下游 |
+| 同写域新增 | 并入现有结果包单的 checklist / 判据；写域分离且是独立结果才拆 |
+| 独立结果新增 | 写域分离且能映射到成功判据时才新增一单，并写 `blocked_by` / `related` 关系 |
+| 全新目标 | 新写一份 brief，并对旧 brief 下所有 `planned` / `ready` 单逐张裁决（保留 / 修订 / 合并 / 取消） |
+
+`cancel_ticket` 不是硬删：记录留在库里作审计。被取消的前置单不算满足 `blocked_by`（只有 `done` 才算），所以取消带下游的单时必须逐张处理依赖它的单，不能留下游卡死。
+
+### 结果包工单粒度
+
+- 一张工单 = 一个可独立验收的结果包，不是「一个功能 / 一个按钮 / 一个接口 / 一张截图」。
+- 包内子项由执行会话在自己的 checklist 或 outline 里拆步骤，不把每个子步骤升成独立单；默认从粗开始，拆分阈值沿用 §16：超过约 8 个文件或 400 行改动且含两个无关用户结果、需要并行、写域天然分离或验收口径不同才拆，小于约 100 行且属同一结果的并回；微功能并入现有包。
+- 验收判据写用户可见的结果级条件与回归级条件（什么不能坏），不写只证明单点功能存在的条件（如「接口返回 200」「按钮已添加」）；验收看整体结果与回归，不逐字面挑错。
+
+### planned 池治理
+
+- `planned` 单是候选假设不是承诺，必须能追溯到某份简报的某个包与成功判据；试点期在简报第 5 节记对应工单号。无来源的算孤儿单，先补来源或 `cancel_ticket` 取消。
+- 每次新需求或方向调整都触发对账；没有新要求时，也至少在开新一轮或下一张单前扫一遍池子：状态、依赖、PRD 版本、是否已被新决定替代。
+- 按对账五步逐张裁决；`revise_ticket` 可用于给 `planned` 单改描述 / 判据，`cancel_ticket` 是取消并留审计。不要另做进度台账，中心库仍是唯一进度来源。
+
+## 18. 上下文落盘与子任务问答（0.18）
+
+母会话在对话里说出的结论、取舍、边界与成功判据，只有落进简报与工单才算上下文；执行会话不确定时默认用 `send_to_session` 给 owner（母会话）发消息回问（`ask_ticket` 只作可选记录），而不是猜、也不是用同步提问卡。这一节把这两件事定成可执行动作。
+
+### 先落盘再开单（聊天不是执行上下文）
+
+- 母会话在对话里给用户的结论、取舍、边界、成功判据，必须先写进简报对应节（§1 / §3 / §4 / §5 / §6）或简报末尾「变更与对账记录」，并跑过 `python tools/brief_gate.py <brief.md>`，之后才能 `create_ticket` / `claim_ticket` / `revise_ticket` / 派单；给用户的回复只是简报的摘要，聊天不是执行上下文。
+- 判据：拿掉母会话聊天，只看简报 + 工单 criteria + 派单现场段（含 brief 注入），一个新执行会话能复述为什么做、做成什么算成、不做什么；不能就不开单、不派单。
+- 结论后续变更时，先更新简报（正文或「变更与对账记录」），再 `revise_ticket` 或通知执行会话；禁止先排单 / 派单、事后才补结论。
+- 母会话在聊天里给用户的长结论，落盘后回复里指出对应简报路径或变更记录行即可；未落盘的内容不许出现在工单依据里。
+
+### 子任务开工自检与消息回问（含跨项目）
+
+**开工自检。** 派单消息必须带：简报绝对路径与 §1 / §4 / §5 原文（由 `dispatch_payload.py --brief` / `start_ticket.py --brief` 自动注入）、项目根与项目自身 PRD / AGENTS 引用、owner 母会话 id，以及「不确定先问 owner」的指令。执行会话开工前先读简报与项目规范，写出 3–7 步 outline（含已知 / 未知、对应成功判据、写域、验证、风险），并用三问自检：
+
+1. 成功判据清楚吗？
+2. 写域与边界清楚吗？
+3. 是否有需要母会话拍板的歧义（接口、数据 / schema、安全、用户可见行为、取舍、跨项目或与代码现状冲突）？
+
+三问都清楚才开工；任一不清且会影响结果就回问；不猜、不自行扩大范围、不用同步提问卡。跨项目同样适用：项目自身规范与简报冲突时先回问，不自行判断取舍。
+
+**回问主通道（消息直连 owner 母会话）。** 执行会话不确定时，先读 brief / PRD / 代码；仍不能定，默认用 `send_to_session` 直接给 owner 母会话（协调会话，id 来自派单消息与 `tickets.owner_session_id`）发消息回问：
+
+1. 消息写清：工单号、问题、2–4 个候选选项与各自后果、已查事实 / 文件行、建议默认与影响；然后结束本轮（不等回复、不轮询）。工单保持 `running`，这条通道不依赖母会话操作工单或数据库。
+2. 母会话收到后读原问题与当前简报：在简报成功判据 / 边界 / §6 默认值范围内的，按协调者口径给出指引，直接 `send_to_session` 回复执行会话（必要时把决定补进简报「变更与对账记录」）；执行会话被唤起后按指引继续，不猜、不扩范围；答后核对队列，不误建新任务。
+3. 若解答会改变成功判据 / 范围 / 接口，先更新简报、必要时 `revise_ticket`，再回复；超出简报授权范围的目标、预算或重大取舍，先向用户确认并更新简报；独立验收会话不参与答题。
+
+**`ask_ticket` 是可选记录，不是唯一通道。** 只有需要把工单置为 `blocked`、且 owner 能 `answer_ticket` 时才使用 `ask_ticket`：`question` 同样写清要决定什么、2–4 个选项与后果、已查事实 / 文件行、建议默认，`options` 可带；一条尝试同时只能有一条开放问题，blocked 占用该会话。若用了 `ask_ticket`，落库后给 owner 发一条短消息（工单号 + `question_id` + 一句问题）唤起它，然后结束本轮。`blocked` 期间不能 `submit_result`，owner 必须 `answer_ticket` 才回 `running`；此时母会话答复时同时 `answer_ticket`（`answered_by=coordinator`、`answered_by_session_id` 写自己、引用简报依据）并用 `send_to_session` 唤回执行会话，唤回消息可只带 `question_id`（不复制答案正文，避免第二份真相）。不用 `ask_ticket` 时工单保持 `running`，母会话回复消息后执行会话被唤起继续。
+
 ## 变更记录
 
 | 版本 | 日期 | 变更 |
+| 0.19 | 2026-12-17 | 回填 §12 AC20–AC31 状态与证据：AC20–AC29 由「待验证」改为「已验证」（引 brief 路径与 brief_gate 退出 0、AGENTS/docs 关键字、`tasks/pilot-R-032-observations.md` 四类指标与基线、AW-206/208 主理会话直验与 AW-207/209 独立验收的 review/merge id、AW-205–209 会话复用与 brief 注入/outline、活简报对账记录、结果包粒度等事实）；AC30、AC31 据实写「部分验证」（规则与工具已落地，但尚无真实消息回问/跨项目派单样本）；每条保留原反例，AC 要求正文与 AC01–AC19 零改动；新增 `tasks/pilot-R-032-observations.md`；头部版本/状态说明与本条变更记录 |
+| 0.18 | 2026-12-17 | 新增 §18「上下文落盘与子任务问答（0.18）」：先落盘再开单（结论/取舍/边界/成功判据先写进 brief 对应节或「变更与对账记录」并过 brief_gate，回复只是摘要，拿掉聊天后 brief+criteria+派单现场段可复述目标，结论变更先更新 brief 再 revise/通知）、子任务开工自检（派单带 brief 绝对路径与 §1/§4/§5 原文、项目根与项目规范、owner 母会话 id；outline 含已知/未知与三问自检，含跨项目冲突先回问）、消息回问主通道（send_to_session 给 owner 母会话发工单号+问题+2–4 选项与后果+已查事实+建议默认与影响，结束本轮，工单保持 running 不依赖母会话操作工单；母会话范围内消息回复指引必要时补 brief）、ask_ticket 仅可选记录（需置 blocked 且 owner 能 answer_ticket 时用；blocked 期间不能 submit_result、owner 必须 answer_ticket 才回 running，同时引用 brief 依据并唤回，唤回消息可只带 question_id；超范围先请用户拍板；独立验收不答题）；§12 追加 AC29–AC31（待验证，各带证据与反例）；头部版本与状态说明、本条变更记录；同步 `docs/briefs.md`、`AGENTS.md` 与 `ticket-dispatch` SKILL。只增，不改既有条文与 AC01–AC28 |
+| 0.17 | 2026-12-17 | 新增 §17「需求变更与计划对账（0.17）」：活简报与「变更与对账记录」（日期/用户原话或变化要点/受影响工单/保留·修订·合并·取消·新增处置/原因，旧行不覆盖）、对账五步与六类变化处置（`revise_ticket`、`cancel_ticket` 留审计且取消前置不满足 `blocked_by` 需处理下游、同写域并入、独立结果才新增、全新目标新 brief 并逐张裁决旧单）、结果包工单粒度（一张单=可独立验收结果包，子步骤用 checklist/outline 不升子单，微功能并入，判据结果级+回归级）、`planned` 池治理（可追溯 brief 包与成功判据，孤儿先补来源或取消）；§12 追加 AC26–AC28（待验证，各带证据与反例）；头部版本与状态说明、本条变更记录；同步 `docs/brief-template.md` 变更与对账记录模板、`docs/briefs.md` 三小节、`AGENTS.md` 入口一条与 `ticket-dispatch` SKILL。只增，不改既有条文与 AC01–AC25 |
+| 0.16 | 2026-12-17 | 在 §16 末尾追加四节：拆解规则（五条与第 5 节四栏 `包名 / 对应结果与成功判据 / 写域 / 依赖`）、验收分档（普通单主理会话意图验收且须读真实产物跑命令，高风险/主理会话自执行单独立验收并带简报，`SELF_REVIEW` 不变）、执行前 outline 与 brief 注入（3–7 步 outline 不设硬闸门，工具注入另单）、会话复用（同 Epic/同领域优先复用空闲且写域不冲突的既有执行会话，保留 `SELF_DISPATCH` 与独立验收）；§12 追加 AC23–AC25（待验证，各带证据与反例）；头部版本与状态说明、本条变更记录；同步 `docs/brief-template.md` §5 四栏、`docs/briefs.md`、`AGENTS.md` 硬规则五与 `ticket-dispatch` SKILL。只增，不改既有条文与 AC01–AC22 |
+| 0.15 | 2026-12-17 | 新增 §16「主理会话与方案简报」：主理会话角色、开单前六节方案简报、试点期路径 `.data/untracked/briefs/<slug>/brief.md` 与 `python tools/brief_gate.py <brief.md>` 闸门；§12 追加 AC20–AC22（待验证，各带证据与反例）；头部版本与状态说明、本条变更记录。只增，不改既有条文与 AC01–AC19 |
 | 0.14 | 2026-12-16 | 回填 AC17–AC19 状态与证据：AC17 / AC18 / AC19 由「待验证」改为「已验证」，证据分别引 AW-194（review `<session-id>`、合并 `0a6f32c43239`、`tests/test_prd_refs.py` 11 项 + 全量 1089 项）、AW-195（review `<session-id>`、合并 `bcac56715758`、`tools/test_dispatch_payload.py` 25 项）、AW-196（review `<session-id>`、合并 `a998997d7143`、`tools/test_start_ticket.py` 10 项）与 `tasks/closing-R-030.md` §2，保留原反例；仅此三行状态与证据、头部版本与本条记录变动，其余条文与 AC01–AC16 零改动 |
 | 0.13 | 2026-12-16 | 追加「派单上下文与 PRD 引用」（AW-193，依据 2026-12-16 派单机制诊断）：①`§7` 工单行补可选 `prd_refs`（`PRD-<三位编号>#<R|AC><两位编号>`，0–50 条，`create_ticket` / `revise_ticket` 校验，非法报 `INVALID_PRD_REF`）；②`§9` 末尾新增「派单上下文与 PRD 引用（0.13）」：`dispatch_payload.py` 自动装配 PRD 条目原文/版本/相关单摘要与最近已合并单摘要，缺引用或解析失败分别报 `PRD_REFS_MISSING` / `PRD_REF_NOT_FOUND` 且 stdout 零字节，骨架段命令改成绝对路径，并登记 `tools/start_ticket.py` 四步需求（本轮只写需求不实现）；③`§12` 表尾追加 AC17 / AC18 / AC19（待验证，各带反例）。`§1`–`§6`、`§8`、`§10`–`§15` 与 AC01–AC16 零改动 |
 | 0.12 | 2026-11-23 | 把「回执的收件人是谁、他不在时怎么办、谁有权收尾」定下来（AW-122）：①收件人只有一个定义——`tickets.owner_session_id`，两个只读工具打印的 `target_session_id` 都取它，origin 只作审计；②接替从「回执失败后的补救」改成「派单流程的一步」：`claim_ticket` 之后、发派单消息之前，派单器用 `tools/handover_owner.py` 把 owner 接到一条活着的常驻会话（工具先核「当前 owner 已不在、目标会话活着、这张单还有收尾动作可做、目标不是执行会话」，owner 还活着或目标已归档都拒绝），不新增宿主能力、不自动接替；③`answer_ticket` 的代答授权从 origin 改成 owner，与 `record_notice` 同一把尺（0.11 的表格漏了这一行，结果接替之后回执能补、问题谁都答不了）；④无人值守下不再要求 `wake_kind` 落在 `queued` / `already-active`，改成「`notices` 有一行写清去向」。新增 §9 的四条说明与 AC15 / AC16；§1–§8、§10–§15 与 AC01–AC14 零改动。`docs/protocol.md`、`docs/无人值守派单.md`、`AGENTS.md` 与代码同一工单同步 |

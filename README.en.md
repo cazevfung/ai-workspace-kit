@@ -8,7 +8,7 @@
 
 [The problem](#the-problem-it-solves) · [What it is](#what-it-is) · [Context boundaries](#context-boundaries) · [Life of a ticket](#the-life-of-one-ticket) · [Gates](#gates-and-decision-points) · [Known limitations](#known-limitations) · [Install](#install) · [Demo](#verification-and-demo)
 
-The workflow has run dozens of tickets in a real project; stripped of project-specific content, it is packaged here at version 0.7.0. It needs Python 3.10+ and an agent host that reads `AGENTS.md`. Dispatch inside Cindy is measured (`create_project` / `send_to_session`); hosts such as Claude Code and Codex are only covered at the "files, scripts and cron" layer — dispatch there follows the manual plan under "Two kinds of host" below. The kit has not run the full loop on those hosts, so this README does not claim "supported".
+The workflow has run dozens of tickets in a real project; stripped of project-specific content, it is packaged here at version 0.7.1. It needs Python 3.10+ and an agent host that reads `AGENTS.md`. Dispatch inside Cindy is measured (`create_project` / `send_to_session`); hosts such as Claude Code and Codex are only covered at the "files, scripts and cron" layer — dispatch there follows the manual plan under "Two kinds of host" below. The kit has not run the full loop on those hosts, so this README does not claim "supported".
 
 ---
 
@@ -33,11 +33,13 @@ It plays the role of a project manager: breaking work down, handing it out, keep
 
 A requirement becomes a ticket before anything runs: a deliverable (topic plus explicit exclusions), acceptance criteria, and a PRD pinned by path and content hash. Unwritable criteria mean the requirement is not ready. Change the PRD and the hash stops matching; old submissions are rejected with `STALE_PRD` until `revise_ticket` runs.
 
+Before the first ticket for a non-trivial goal, the lead session writes a six-section brief from `docs/brief-template.md` (guidance in `docs/briefs.md`) and runs `python tools/brief_gate.py <brief.md>` before deciding whether to split it into tickets. Executor sessions read the brief and project rules first; on a real ambiguity they message the owner through `send_to_session` (`question_payload.py` prints the full arguments), and `ask_ticket` remains an optional record only when the ticket needs to be `blocked`.
+
 ### Handing it out
 
 A ticket is dispatched to its project's workspace and picked up by a newly opened executor session; a coordinator binding its own identifier is rejected as `SELF_DISPATCH`. One ticket per project runs at a time — a busy project answers `DISPATCH_BUSY` — and parallel work requires an explicit `allow_parallel`.
 
-An executor can start a ticket with one command: `python tools/start_ticket.py --ticket <id> --session-id <self-reported>` checks the ticket, binds the session, creates or reuses the worktree, and prints the criteria, the original `prd_refs` entries and the receipt command. `dispatch_payload.py` assembles those PRD reference entries automatically (table definition rows or headings only), and schema 17 stores them on `tickets.prd_refs` (`create_ticket` / `revise_ticket` accept them optionally, `get_ticket` returns them).
+An executor can start a ticket with one command: `python tools/start_ticket.py --ticket <id> --session-id <self-reported>` checks the ticket, binds the session, creates or reuses the worktree, and prints the criteria, the original `prd_refs` entries, the receipt command and the return-question hint; with `--brief <brief.md>` it validates the brief first and prints its path plus sections 1 and 5. `dispatch_payload.py` assembles those PRD reference entries automatically (table definition rows or headings only), and with `--brief` injects the brief path and the originals of sections 1, 4 and 5 into the dispatch payload; schema 17 stores `prd_refs` on `tickets.prd_refs` (`create_ticket` / `revise_ticket` accept them optionally, `get_ticket` returns them).
 
 ### Keeping it moving
 
@@ -122,6 +124,8 @@ Rules in documents usually go unread, so constraints live in exit codes; these c
 | Gate | Blocks | Runs |
 | --- | --- | --- |
 | `work_gate.py` | Commits without a ticket or with an unbound attempt | commit hook |
+| `brief_gate.py` | Briefs with a missing or empty section or a bare placeholder | before opening the first ticket |
+| `question_payload.py` | Hand-built return questions missing `target_session_id`, ticket id or executor session id | when an executor needs to ask the owner |
 | `doc_gate.py` | Plans with no PRD basis, missing sections, unverifiable evidence | before work starts |
 | `close_gate.py` | Closing packets with missing sections or stale status | before a round ends |
 | `intake_gate.py` | Handoff packets with missing sections | at handoff |
@@ -207,16 +211,16 @@ After installing, run three commands:
 ```bash
 cd ~/ai-workspace
 python tools/work_gate.py --list     # the first command of any round
-python tools/run_tests.py            # should pass: tests/ 423 + tools/ 824 = 1247, 0 failures
+python tools/run_tests.py            # should pass: tests/ 423 + tools/ 862 = 1285, 0 failures
 python tools/doc_gate.py --all       # should exit 0
 ```
 
 **One thing to know before running the tests from the source package.** The `*-source.zip` attached to
 a release extracts into a directory that is **not a git work tree**. Running `python tools/run_tests.py`
-there reports 9 skips (`test_eol_check` 4, `test_doc_gate` 2, `test_auto_merge_zones` 1, `test_work_gate` 1,
-`test_close_gate` 1), because the directory is not a git work tree or the staging-area precondition does
-not hold; each skips and says why. A skip is not a failure: the summary line still reads "all passed".
-To run all 1247 with nothing skipped, run `git init` in that directory, make one commit, then run the same command.
+there reports 10 skips (`test_eol_check` 4, `test_doc_gate` 2, `test_auto_merge_zones` 1, `test_work_gate` 1,
+`test_close_gate` 1, `test_brief_gate` 1), because the directory is not a git work tree, the staging-area
+precondition does not hold, or the upstream dogfood brief is not shipped; each skips and says why. A skip is not a failure: the summary line still reads "all passed".
+To run all 1285 with nothing skipped, run `git init` in that directory, make one commit, then run the same command.
 
 Then connect the workspace to the host and a business repository:
 
@@ -267,19 +271,19 @@ The order is `create_ticket -> claim_ticket -> open_session -> bind_session -> s
 
 **Run `add_project.py` before anything else.** Every business repository has to be connected first: `python tools/add_project.py D:/my-project` writes `<repo>/.agents/ticket-config.json` (`test_cmd` / `target_branch` / `test_timeout`) and points that repository's `core.hooksPath` at the kit's `.githooks`. `tools/auto_merge.py` resolves the test command in three layers — the entry for that `project_id` in `tools/merge-projects.json` first, then the target repository's own `.agents/ticket-config.json` (the one `add_project.py` writes), then the default `python tools/run_tests.py`. Skipping the step therefore never passes silently: the default layer runs this workspace's entry point, and when the repository has no such script the merge stops with `NO_TEST_COMMAND` ("this project has no test command configured"), not with a green suite. A project whose test entry differs from the default (HarmonyOS runs `node tests/*.test.mjs`, cutout-lab runs `pytest tests`) must be registered; "no tests ran" looking like "tests passed" is the thing this step prevents.
 
-The test count is whatever `run_tests.py` reports in its summary line and changes between tags; the current kit installs 1247 (`tests/` 423, `tools/` 824) into an isolated user-level directory (`--agents-home`). That number was measured on an installed copy, not only in the source tree:
+The test count is whatever `run_tests.py` reports in its summary line and changes between tags; the current kit installs 1285 (`tests/` 423, `tools/` 862) into an isolated user-level directory (`--agents-home`). That number was measured on an installed copy, not only in the source tree:
 
 ```bash
 # temporary workspace + isolated user-level directory; leaves your own ~/.agents alone
 DRILL=/tmp/awk104-drill
 python install.py --workspace "$DRILL/ws" --agents-home "$DRILL/home/.agents" --allow-user-config
-cd "$DRILL/ws" && python tools/run_tests.py      # last line must read 结果：全部通过, 1247 tests
+cd "$DRILL/ws" && python tools/run_tests.py      # last line must read 结果：全部通过, 1285 tests
 python verify/verify_receipt.py --workspace .    # verify/ ships with the workspace after install
 ```
 
 Both layouts have to work: in the source tree `verify_receipt.py` sits at the repository root (`install.py` copies it from there), while in an installed workspace it sits at `<workspace>/verify/`. `tools/test_verify_receipt.py` accepts either; if only a non-runnable shell was shipped it errors out on the spot instead of skipping quietly.
 
-Known differences from the upstream workspace the engine was synced from: the task-centre engine matches its schema 17 (migrations 9–17, id issuing, `planned` queue and dependency links, trips, conflict preview, `criteria_version`, `prd_refs` and `repair_merge_provenance`, `tickets.requester_session_id` and `notices.message_id`, `tickets.owner_session_id` with `take_over_ticket` / `report_notice_failure`, the four merge-provenance columns including the `manual` and `backfill` sources that re-check ancestry on the spot, the two newer operations `archive_ticket` (tenth state `archived`) and `rename_project`, `review_dispatched`, three-tier reviews `pass` / `unverified` / `fail`, and `planned` tickets that may hold an empty criteria list), and `kit/PRD/` now carries `PRD-001` plus the `PRD-010`~`PRD-015` bodies with paths rewritten for the kit (the upstream machine path no longer appears under `kit/PRD/`; the line-by-line inventory is the "公开仓库里剩下的本机路径" entry in `CHANGELOG.md`) — `PRD-002`~`PRD-009` stay in `design/PRD/` as this toolkit's own design history. The tooling gaps are closed too: `next_action`, `receipt_payload`, `handover_owner`, `coordinator_state`, `archive_legacy`, `backfill_merges` and `tools/merge-projects.json` ship with the kit, `work_gate` knows the pool age line and the closing-packet backing rule, `close_gate` judges section 5 item by item, and `docs/protocol.md` is the workspace copy (only the `{{WORKSPACE}}` placeholder, the `INPUT_UNREADABLE` paragraph and the publication-ticket commit-location section are the kit's own). Five differences are deliberate: the `auto_merge.py` test command resolves through three layers (`tools/merge-projects.json` → the target repository's own `.agents/ticket-config.json`, written by `add_project.py` → the default `python tools/run_tests.py`; the upstream workspace only has the first) and its pre-record schema gate looks for the engine at **both** `task_center/db.py` and `kit/task_center/db.py` (looking only at the repository root is why that gate silently skipped in this very repo); usage lines keep the `{{WORKSPACE}}` placeholder instead of a fixed path; `doc_gate.py` also accepts the in-repo skill trees (`skills/workspace`, `skills/generic`); and test fixtures are scrubbed (`<session-id>`, `X:/sample-project`).
+Known differences from the upstream workspace the engine was synced from: the task-centre engine matches its schema 17 (migrations 9–17, id issuing, `planned` queue and dependency links, trips, conflict preview, `criteria_version`, `prd_refs` and `repair_merge_provenance`, `tickets.requester_session_id` and `notices.message_id`, `tickets.owner_session_id` with `take_over_ticket` / `report_notice_failure`, the four merge-provenance columns including the `manual` and `backfill` sources that re-check ancestry on the spot, the two newer operations `archive_ticket` (tenth state `archived`) and `rename_project`, `review_dispatched`, three-tier reviews `pass` / `unverified` / `fail`, and `planned` tickets that may hold an empty criteria list), and `kit/PRD/` now carries `PRD-001` plus the `PRD-010`~`PRD-015` bodies with paths rewritten for the kit (the upstream machine path no longer appears under `kit/PRD/`; the line-by-line inventory is the "公开仓库里剩下的本机路径" entry in `CHANGELOG.md`) — `PRD-002`~`PRD-009` stay in `design/PRD/` as this toolkit's own design history. The tooling gaps are closed too: `next_action`, `receipt_payload`, `handover_owner`, `coordinator_state`, `archive_legacy`, `backfill_merges` and `tools/merge-projects.json` ship with the kit, `work_gate` knows the pool age line and the closing-packet backing rule, `close_gate` judges section 5 item by item, `docs/brief-template.md`, `docs/briefs.md` and `brief_gate.py` (the six-section brief gate), `question_payload.py` (the return-question `send_to_session` payload for the owner) and brief injection via `start_ticket.py --brief` / `dispatch_payload.py --brief` ship with the kit, and `docs/protocol.md` is the workspace copy (only the `{{WORKSPACE}}` placeholder, the `INPUT_UNREADABLE` paragraph and the publication-ticket commit-location section are the kit's own). Five differences are deliberate: the `auto_merge.py` test command resolves through three layers (`tools/merge-projects.json` → the target repository's own `.agents/ticket-config.json`, written by `add_project.py` → the default `python tools/run_tests.py`; the upstream workspace only has the first) and its pre-record schema gate looks for the engine at **both** `task_center/db.py` and `kit/task_center/db.py` (looking only at the repository root is why that gate silently skipped in this very repo); usage lines keep the `{{WORKSPACE}}` placeholder instead of a fixed path; `doc_gate.py` also accepts the in-repo skill trees (`skills/workspace`, `skills/generic`); and test fixtures are scrubbed (`<session-id>`, `X:/sample-project`).
 
 In the kit repository, the nine-step self-check installs into a temporary HOME and walks the whole loop:
 
@@ -325,7 +329,7 @@ ai-workspace/
 └── .githooks/             # commit hooks
 ```
 
-The skills are also installed to `~/.agents/skills`, so an agent can read them in any project; `v0.7.0` installs 29:
+The skills are also installed to `~/.agents/skills`, so an agent can read them in any project; `v0.7.1` installs 29:
 
 - **Workspace skills (7):** `prd-authoring`, `pdsa-workflow`, `ticket-dispatch`, `plan-gate`, `skill-routing`, `shared-resource-identity`, `bootstrap-workspace`
 - **General skills (22):** `brainstorming`, `writing-plans`, `executing-plans`, `test-driven-development`, `systematic-debugging`, `verification-before-completion`, `code-review-and-quality`, `requesting-code-review`, `receiving-code-review`, `merge-latest-branches`, `writing-skills`, `shuo-ren-hua`, `dispatching-parallel-agents`, `subagent-driven-development`, `resumable-implementation-contracts`, `using-git-worktrees`, `doubt-driven-development`, `planning-and-task-breakdown`, `project-routing`, `handoff-to-workspace`, `ui-design`, `video-jerky-repair`
@@ -422,7 +426,7 @@ python uninstall.py --skills                            # remove only this kit's
 ```bash
 python maintainer/sync_from_origin.py        # 1. sync, absolute paths become {{WORKSPACE}}
 python maintainer/redact_for_public.py       # 2. strip usernames, session IDs, upstream names
-python verify/verify_install.py              # 3. install into a temp dir; all 23 checks pass
+python verify/verify_install.py              # 3. install into a temp dir; all 24 checks pass
 ```
 
 Step 2 is not optional: `kit/tests/fixtures` is copied verbatim, so the sync brings real usernames and session IDs along; `redact_for_public.py --check` runs the same scan alone. `README`, `install.py`, `uninstall.py`, `kit/AGENTS.md`, `kit/PRD/`, `docs/*.md` are hand-maintained and never overwritten. Bump `VERSION` and update `CHANGELOG.md` on release.
