@@ -33,7 +33,7 @@
 
 ### 用例数与闸门
 
-**本机仓库（git 检出）**：`python tools/run_tests.py` 汇总 `tests/ 423 OK；tools/ 824 OK | 合计 1247 项`，末行 `结果：全部通过`；2 条 skip（`test_close_gate` 与 `test_doc_gate` 各 1 条，前提不成立）。`python verify/verify_install.py` 24/24 项全部 PASS。`python maintainer/redact_for_public.py --check` 退出码 0。
+**本机仓库（git 检出）**：`python tools/run_tests.py` 汇总 `tests/ 423 OK；tools/ 824 OK | 合计 1247 项`，末行 `结果：全部通过`；2 条 skip（`test_close_gate` 与 `test_doc_gate` 各 1 条，前提不成立）。`python verify/verify_install.py` 24/24 项全部 PASS。`python maintainer/redact_for_public.py --check` 退出码 0。返工修复：`install.py` 的 `copy_tree` 跳过运行时目录（`.data` / `.worktrees` / `.git`），避免它与并行 `test_eol_check` 在 `kit/.data/lf-check` 抢文件，也避免把本机数据装进用户工作区；删掉 `kit/.data` 后默认并行 `python tools/run_tests.py` 连续跑 3 次均为 1247 项全绿。
 
 **源码包（非 git 目录）**：把 `dist/ai-workspace-kit-0.7.0-source.zip` 解到非 git 临时目录跑同一条命令，汇总同样是 `tests/ 423 OK；tools/ 824 OK | 合计 1247 项`，末行 `结果：全部通过`；9 条 skip（`test_eol_check` 4 条、`test_doc_gate` 2 条、`test_auto_merge_zones` 1 条、`test_work_gate` 1 条、`test_close_gate` 1 条），前提都是该目录不是 git 工作树或对应的暂存区前提不成立，没有把断言改成迁就环境。
 
