@@ -93,6 +93,8 @@ KEEP_AS_IS = {
         "套件独有的两节：schema 面说明、发布类工单的提交落在哪里",
     "kit/tools/test_start_ticket.py":
         "同步把回执命令里的原工作区路径换成 {{WORKSPACE}} 占位符后，未安装的套件源码下输出是字面量占位符；断言按字面量写",
+    "kit/tools/test_brief_gate.py":
+        "套件仓库不发原工作区的 .data/untracked 简报：dogfood 用例按前提不成立写明原因与补法后 skip；原工作区那份直接断言简报存在",
 }
 
 

@@ -152,6 +152,9 @@ def find_placeholders(raw: str):
 
 EXEC_SECTION = "执行包与顺序"
 PACKAGE_MARKERS = ("包名", "对应结果", "写域", "依赖")
+WHY_MARKER = "为什么"
+COMMIT_MARKER = "本轮承诺包"
+CANDIDATE_MARKER = "候选"
 
 
 def _table_cells(line: str):
@@ -168,8 +171,8 @@ def _is_separator_row(cells):
     return bool(cells) and all(re.fullmatch(r":?-{2,}:?", cell or "") for cell in cells)
 
 
-def section5_problems(raw: str):
-    """检查§5 四栏结构：四列表格+数据行，或每条顶层 `- ` 列表项含四个标记。"""
+def legacy_section5_problems(raw: str):
+    """旧版 §5 四栏检查（供不要求两态的兼容调用方保留旧行为）。"""
     lines = raw.splitlines()
     tables = []
     current = []
@@ -237,6 +240,180 @@ def section5_problems(raw: str):
     return problems
 
 
+def _marker_kind(line: str):
+    """判断一行是不是「本轮承诺包 / 候选」两态段标记（标题、粗体或纯标签行）。"""
+    s = line.strip()
+    if not s:
+        return None
+    is_heading = bool(re.match(r"^#{1,6}\s", s))
+    is_bold_label = s.startswith("**") and s.endswith("**") and len(s) <= 100
+    cleaned = re.sub(r"^[#*]+\s*", "", s).strip().strip("*").strip()
+    if is_heading or is_bold_label:
+        if cleaned.startswith(COMMIT_MARKER):
+            return "commit"
+        if cleaned.startswith(CANDIDATE_MARKER):
+            return "candidate"
+        if COMMIT_MARKER in cleaned:
+            return "commit"
+        if CANDIDATE_MARKER in cleaned:
+            return "candidate"
+        return None
+    for kind, key in (("commit", COMMIT_MARKER), ("candidate", CANDIDATE_MARKER)):
+        if not cleaned.startswith(key):
+            continue
+        rest = cleaned[len(key):].strip()
+        if rest in ("", ":", "："):
+            return kind
+        if rest.startswith(("（", "(")) and re.fullmatch(r"[（(][^）)]*[）)]?\s*[：:]?", rest):
+            return kind
+        if rest.startswith(("：", ":")) and len(rest) <= 3:
+            return kind
+    return None
+
+
+def _split_two_states(lines):
+    """按两态段标记切成 [(kind, content_lines), ...]。"""
+    segments = []
+    current_kind = None
+    current_content = []
+    for line in lines:
+        kind = _marker_kind(line)
+        if kind:
+            if current_kind is not None:
+                segments.append((current_kind, current_content))
+            current_kind = kind
+            current_content = []
+        elif current_kind is not None:
+            current_content.append(line)
+    if current_kind is not None:
+        segments.append((current_kind, current_content))
+    return segments
+
+
+def _preview(text: str) -> str:
+    preview = text.strip()
+    if len(preview) > 60:
+        preview = preview[:60] + "…"
+    return preview
+
+
+def _parse_tables(content_lines):
+    tables = []
+    current = []
+    for line in content_lines:
+        if line.strip().startswith("|"):
+            current.append(line)
+        elif current:
+            tables.append(current)
+            current = []
+    if current:
+        tables.append(current)
+    parsed = []
+    for table in tables:
+        rows = []
+        for line in table:
+            cells = _table_cells(line)
+            if cells is None:
+                continue
+            if _is_separator_row(cells):
+                continue
+            rows.append((line, cells))
+        if not rows:
+            continue
+        parsed.append((rows[0][0], rows[0][1], rows[1:]))
+    return parsed
+
+
+def section5_problems(raw: str):
+    """检查 §5 两态与承诺包：本轮承诺包 1–2 个且每条含五标记，候选存在且有内容。"""
+    lines = raw.splitlines()
+    segments = _split_two_states(lines)
+    has_commit = any(kind == "commit" for kind, _ in segments)
+    has_candidate = any(kind == "candidate" for kind, _ in segments)
+    problems = []
+    if not has_commit:
+        problems.append(
+            f"§5「{EXEC_SECTION}」缺少「{COMMIT_MARKER}」段标记（旧版单筒列表不再通过；"
+            "需分「本轮承诺包」与「候选（不建单）」两段）"
+        )
+    if not has_candidate:
+        problems.append(
+            f"§5「{EXEC_SECTION}」缺少「{CANDIDATE_MARKER}（不建单）」段标记"
+            "（旧版单筒列表不再通过；候选只登记不建单）"
+        )
+    if not has_commit and not has_candidate:
+        return problems
+
+    commit_lines = []
+    candidate_lines = []
+    for kind, content in segments:
+        if kind == "commit":
+            commit_lines.extend(content)
+        elif kind == "candidate":
+            candidate_lines.extend(content)
+
+    if has_commit:
+        entries = []
+        for header_line, header, data_rows in _parse_tables(commit_lines):
+            marker_cols = {}
+            for marker in (*PACKAGE_MARKERS, WHY_MARKER):
+                for idx, cell in enumerate(header):
+                    if marker in cell:
+                        marker_cols[marker] = idx
+                        break
+            missing_cols = [m for m in (*PACKAGE_MARKERS, WHY_MARKER) if m not in marker_cols]
+            if missing_cols:
+                problems.append(
+                    f"§5「{EXEC_SECTION} · {COMMIT_MARKER}」表格缺列：{'、'.join(missing_cols)}"
+                    f"（表头：{_preview(header_line)}）"
+                )
+            for row_line, row_cells in data_rows:
+                entries.append(("table", row_line, row_cells, marker_cols, missing_cols))
+        for line in commit_lines:
+            if line.startswith("- "):
+                entries.append(("list", line, None, None, None))
+
+        if len(entries) == 0:
+            problems.append(
+                f"§5「{EXEC_SECTION} · {COMMIT_MARKER}」没有承诺包（至少 1 个、最多 2 个；"
+                "每条需写包名/对应结果/写域/依赖/为什么）"
+            )
+        elif len(entries) > 2:
+            problems.append(
+                f"§5「{EXEC_SECTION} · {COMMIT_MARKER}」承诺包超限：{len(entries)} 个（最多 2 个）"
+            )
+
+        for kind, line, row_cells, marker_cols, missing_cols in entries:
+            if kind == "list":
+                missing = [m for m in (*PACKAGE_MARKERS, WHY_MARKER) if m not in line]
+                if missing:
+                    problems.append(
+                        f"§5「{EXEC_SECTION} · {COMMIT_MARKER}」列表项缺 {'、'.join(missing)}：{_preview(line)}"
+                    )
+            else:
+                if missing_cols:
+                    continue
+                for marker, idx in marker_cols.items():
+                    if idx >= len(row_cells) or not row_cells[idx].strip():
+                        problems.append(
+                            f"§5「{EXEC_SECTION} · {COMMIT_MARKER}」表格数据行缺「{marker}」列的值：{_preview(line)}"
+                        )
+                        break
+
+    if has_candidate:
+        meaningful = []
+        for line in candidate_lines:
+            stripped = line.strip()
+            if not stripped or HR.match(line) or HEADING.match(line):
+                continue
+            meaningful.append(stripped)
+        if not meaningful:
+            problems.append(
+                f"§5「{EXEC_SECTION} · {CANDIDATE_MARKER}（不建单）」段为空：至少写候选或写「无」"
+            )
+    return problems
+
+
 def section_blocks(text: str):
     """返回 {节名: {"heading": 原 H2 行, "body": 原正文}}，供派单与开工注入。"""
     blocks = {}
@@ -263,8 +440,13 @@ def section_blocks(text: str):
     return blocks
 
 
-def validate(text: str):
-    """对简报全文做结构校验，返回 (各节内容, 问题列表)。"""
+def validate(text: str, require_two_state: bool = False):
+    """对简报全文做结构校验，返回 (各节内容, 问题列表)。
+
+    `require_two_state=True` 时 §5 必须按「本轮承诺包 / 候选（不建单）」两态校验
+    （brief_gate CLI 默认走这条路）；不传时保留旧版 §5 四栏检查，供既有调用方
+    （dispatch_payload / start_ticket 的历史夹具）兼容。
+    """
     sections, missing, _unknown = scan(text)
     problems = []
     for name in missing:
@@ -280,7 +462,11 @@ def validate(text: str):
         if placeholders:
             problems.append(f"含占位符（{name}）：{'、'.join(placeholders)}")
     if EXEC_SECTION not in missing and not is_empty(sections.get(EXEC_SECTION, "")):
-        problems.extend(section5_problems(sections.get(EXEC_SECTION, "")))
+        raw5 = sections.get(EXEC_SECTION, "")
+        if require_two_state:
+            problems.extend(section5_problems(raw5))
+        else:
+            problems.extend(legacy_section5_problems(raw5))
     return sections, problems
 
 
@@ -345,7 +531,7 @@ def main(argv=None) -> int:
         print(f"闸门未通过：无法以 UTF-8 读取 {args[0]}：{exc}", file=sys.stderr)
         return 2
 
-    sections, problems = validate(text)
+    sections, problems = validate(text, require_two_state=True)
 
     if problems:
         print(f"闸门未通过：共 {len(problems)} 处问题", file=sys.stderr)
