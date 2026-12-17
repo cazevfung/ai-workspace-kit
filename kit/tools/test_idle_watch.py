@@ -38,13 +38,14 @@ def stamp(minutes_ago: float) -> int:
 
 
 def session_row(session_id, title="会话", workdir=WORKDIR,
-                status="active", hidden_at=None):
+                status="active", hidden_at=None, source="desktop"):
     return {
         "id": session_id,
         "title": title,
         "working_dir": workdir,
         "status": status,
         "hidden_at": hidden_at,
+        "source": source,
         "created_at": stamp(600),
         "last_activity_at": stamp(1),
         "user_send_at": None,
@@ -79,13 +80,14 @@ def text(value):
 
 
 def build_sessions_db(path, sessions=(), messages=()):
+    """造两表。`sessions.source` 是真库里的列，定时那一档按它判（不是标题）。"""
     conn = sqlite3.connect(str(path))
     conn.executescript(
         """
         CREATE TABLE sessions (
             id TEXT PRIMARY KEY, title TEXT, working_dir TEXT, status TEXT,
-            hidden_at INTEGER, created_at INTEGER, last_activity_at INTEGER,
-            user_send_at INTEGER
+            hidden_at INTEGER, source TEXT, created_at INTEGER,
+            last_activity_at INTEGER, user_send_at INTEGER
         );
         CREATE TABLE messages (
             id TEXT PRIMARY KEY, session_id TEXT, role TEXT, content TEXT,
@@ -95,11 +97,11 @@ def build_sessions_db(path, sessions=(), messages=()):
     )
     for row in sessions:
         conn.execute(
-            "INSERT INTO sessions (id,title,working_dir,status,hidden_at,created_at,"
-            "last_activity_at,user_send_at) VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO sessions (id,title,working_dir,status,hidden_at,source,"
+            "created_at,last_activity_at,user_send_at) VALUES (?,?,?,?,?,?,?,?,?)",
             (row["id"], row["title"], row["working_dir"], row["status"],
-             row["hidden_at"], row["created_at"], row["last_activity_at"],
-             row["user_send_at"]),
+             row["hidden_at"], row.get("source", "desktop"), row["created_at"],
+             row["last_activity_at"], row["user_send_at"]),
         )
     for row in messages:
         conn.execute(
@@ -729,6 +731,130 @@ class ReviewerSessionTest(unittest.TestCase):
         self.assertIn("单子侧 1 条", tail)
         self.assertIn("关单历史 0 条", tail)
         self.assertIn("在跑工单跳过 1 条", tail)
+
+
+class ScheduledSessionTest(unittest.TestCase):
+    """定时任务自己开的会话单列一档：判据是 `sessions.source`，不是标题前缀。
+
+    现场（2026-11-25）：巡检每 10 分钟开一个新会话、每个都留一句问话，22 条 WAIT
+    里 21 条是它，真正在等人的那条要人从一堆噪音里挑。这一档必须仍然可见（巡检
+    自己卡住了也是问题），只是单列目录 + 单独计数、不进退出码。反例是「一滤了之」：
+    直接删掉不打印、不计数，名单干净了，「巡检自己卡住了」也一起消失。
+
+    两个必的用例对着 C4：「定时会话以问句收尾」与「主任务以问句收尾」各一次。
+    """
+
+    SCHEDULER_TITLE = "[Schedule] AI工作区 · 巡检与唤醒（只读·每10分钟）"
+
+    def setUp(self):
+        import tempfile
+
+        self._tempdir = tempfile.TemporaryDirectory()
+        self.tempdir = Path(self._tempdir.name)
+        self.sessions_db = self.tempdir / "cindy-test.db"
+        self.ticket_db = self.tempdir / "task-center.sqlite3"
+
+    def tearDown(self):
+        self._tempdir.cleanup()
+
+    def build(self, sessions, messages, attempts=(), tickets=(), reviews=()):
+        for path in (self.sessions_db, self.ticket_db):
+            if path.exists():
+                path.unlink()
+        build_sessions_db(self.sessions_db, sessions, messages)
+        build_ticket_db(self.ticket_db, attempts, tickets, reviews)
+
+    def message(self, session_id, role, minutes_ago, content=None):
+        """相对真实 now 的消息：走 main() 的用例不能挂在夹具的固定 NOW 上。"""
+        row = message_row(session_id, role, 0, content=content)
+        row["created_at"] = int(idle_watch.now_ms() - minutes_ago * 60000)
+        return row
+
+    def run_scan(self, *extra):
+        return run_main(["--sessions-db", str(self.sessions_db),
+                         "--db", str(self.ticket_db), *extra])
+
+    def last_line(self, out):
+        return [line for line in out.splitlines() if line.strip()][-1]
+
+    def test_scheduled_session_question_goes_to_its_own_tier(self):
+        """定时会话以问句收尾：不进 WAIT 名单，进 SCHEDULED 档并被单独计数。"""
+        scheduled = "tttttttt-0001-4001-8001-000000000001"
+        self.build(
+            [session_row(scheduled, title=self.SCHEDULER_TITLE, source="scheduler")],
+            [self.message(scheduled, "assistant", 300,
+                          text("要不要我把这轮巡检结果整理成一张表？"))],
+        )
+
+        code, out, _ = self.run_scan()
+        wait_lines = [line for line in out.splitlines() if line.startswith("WAIT ")]
+        scheduled_lines = [line for line in out.splitlines()
+                           if line.startswith(f"{idle_watch.SCHEDULED} ")]
+        self.assertEqual(wait_lines, [])              # 不混进 WAIT 名单
+        self.assertEqual(len(scheduled_lines), 1)     # 但仍要看得见
+        self.assertIn(scheduled, scheduled_lines[0])
+        self.assertEqual(code, 0)                     # 不进退出码
+        tail = self.last_line(out)
+        self.assertIn("WAIT 0 条", tail)
+        self.assertIn("定时巡检会话：跳过 1 条", out)   # 单独的计数行
+        self.assertIn("source='scheduler'", out)
+
+    def test_scheduled_does_not_drown_the_real_one(self):
+        """主任务也以问句收尾时：WAIT 名单里只有它一条，定时那 21 条不影响退出码与计数。"""
+        real = "tttttttt-0002-4002-8002-000000000002"
+        scheduled_ids = [f"tttttttt-0100-4100-8100-{index:012d}" for index in range(21)]
+        sessions = [session_row(real, title="台词审稿")]
+        messages = [self.message(real, "assistant", 447,
+                                 text("这段台词你希望我按哪版口径改？"))]
+        for session_id in scheduled_ids:
+            sessions.append(session_row(session_id, title=self.SCHEDULER_TITLE,
+                                        source="scheduler"))
+            messages.append(self.message(session_id, "assistant", 40,
+                                         text("要不要我把这轮巡检结果整理成一张表？")))
+        self.build(sessions, messages)
+
+        code, out, _ = self.run_scan()
+        wait_lines = [line for line in out.splitlines() if line.startswith("WAIT ")]
+        self.assertEqual(len(wait_lines), 1)
+        self.assertIn(real, wait_lines[0])
+        self.assertNotIn("[Schedule]", wait_lines[0])
+        self.assertIn(" main_task ", wait_lines[0])
+        self.assertEqual(code, 1)                      # 真在等人的那条照样红
+        scheduled_lines = [line for line in out.splitlines()
+                           if line.startswith(f"{idle_watch.SCHEDULED} ")]
+        self.assertEqual(len(scheduled_lines), 21)
+        for line in scheduled_lines:
+            self.assertIn("[Schedule]", line)
+        self.assertIn("定时巡检会话：跳过 21 条", out)
+        tail = self.last_line(out)
+        self.assertIn("WAIT 1 条", tail)
+        self.assertIn("主任务 1 条", tail)
+
+        code, out, _ = self.run_scan("--json")
+        payload = json.loads(out)
+        self.assertEqual(len(payload["waiting"]), 1)      # 两个数组，不是一个大名单
+        self.assertEqual(len(payload["scheduled"]), 21)
+        self.assertEqual(payload["waiting"][0]["session_id"], real)
+        self.assertEqual(payload["summary"]["wait"], 1)   # wait 只数进退出码的
+        self.assertEqual(payload["summary"]["scheduled"], 21)
+        # C3：两个数组相加 = 这次扫出的 WAIT 总数
+        self.assertEqual(len(payload["waiting"]) + len(payload["scheduled"]),
+                         payload["summary"]["total_wait"])
+
+    def test_title_prefix_is_not_the_judgement(self):
+        """标题带 `[Schedule]` 但 source 是 desktop 的照旧报 WAIT：区分靠 source，不靠标题。"""
+        session = "tttttttt-0003-4003-8003-000000000003"
+        self.build(
+            [session_row(session, title=self.SCHEDULER_TITLE, source="desktop")],
+            [self.message(session, "assistant", 90, text("这个要不要我先改？"))],
+        )
+
+        code, out, _ = self.run_scan()
+        self.assertEqual(code, 1)
+        wait_lines = [line for line in out.splitlines() if line.startswith("WAIT ")]
+        self.assertEqual(len(wait_lines), 1)
+        self.assertIn(session, wait_lines[0])
+        self.assertIn("定时巡检会话：跳过 0 条", out)
 
 
 class OutputAndExitCodeTest(unittest.TestCase):

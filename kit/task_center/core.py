@@ -1,6 +1,6 @@
 """Local trusted-user task commands. No host identity or session dispatch is implied."""
 import hashlib
-import json
+import json, os
 import re
 import sqlite3
 import subprocess
@@ -32,7 +32,7 @@ FIELDS = {
     "rename_project": {"project_id", "name", "changed_by"},
     "list_projects": set(),
     "create_ticket": {"project_id", "ticket_id", "title", "deliverable", "prd_path", "criteria", "root",
-                      "state", "blocked_by", "related", "rides_with", "requester_session_id"},
+                      "state", "blocked_by", "related", "rides_with", "requester_session_id", "prd_refs"},
     "get_ticket": {"project_id", "ticket_id"},
     "list_tickets": {"project_id", "limit", "offset", "planned", "--planned"},
     "events": {"project_id", "ticket_id", "limit", "offset"},
@@ -43,7 +43,7 @@ FIELDS = {
                       "head_sha", "base_sha", "repo_kind"},
     "recover_ticket": {"project_id", "ticket_id", "attempt_id", "expected_revision", "reason"},
     "revise_ticket": {"project_id", "ticket_id", "expected_revision", "reason", "prd_path", "criteria", "deliverable", "reopen",
-                      "restart", "blocked_by", "related", "rides_with"},
+                      "restart", "blocked_by", "related", "rides_with", "prd_refs"},
     "cancel_ticket": {"project_id", "ticket_id", "expected_revision", "reason"},
     # 第十个终态（AW-128）：只能由 `done` 进去，必带理由，`revision` 不变——归档不是
     # 新的一代，它是「这张单已经验收过、但账在库里对不上」这件事被承认下来。
@@ -494,6 +494,8 @@ def latest_head_sha(conn, ticket_id):
 def ticket_dict(row, warnings=None):
     value = dict(row)
     value["criteria"] = json_column(value["criteria"], "criteria", f"ticket {value.get('id')}", warnings, as_list=True)
+    value["prd_refs"] = json_column(value.get("prd_refs"), "prd_refs", f"ticket {value.get('id')}",
+                                     warnings, as_list=True)
     return value
 
 
@@ -734,6 +736,7 @@ class Center:
         # 只校 PRD 路径存在，不算摘要也不存它（PRD-014 R2.1）：依据在 claim 那一刻才定格。
         # fingerprint() 顺带把「文件不在项目里」「超过 32 MiB」这几件事当场判掉。
         prd = fingerprint(root, text(data, "prd_path"))
+        refs = validate_prd_refs(data.get("prd_refs", []), prd["path"], root)
         links = link_payload(data)
         # 请求方是发起这张单的会话（PRD-015 R5）：可选，不传就留 NULL。
         # 关键是不拿协调会话冒充：两者大多数时候不是同一条会话，写错了就是一条假事实。
@@ -742,9 +745,10 @@ class Center:
         self._check_link_targets(conn, tid, links)
         # 列名写全，不用位置插入：schema 每加一列，位置插入就会静默错位。
         conn.execute("INSERT INTO tickets(id,project_id,title,deliverable,prd_path,prd_sha256,criteria,"
-                     "revision,criteria_version,state,current_attempt,created_at,requester_session_id)"
-                     " VALUES (?,?,?,?,?,NULL,?,1,1,?,NULL,?,?)",
-                     (tid, pid, title, deliverable, prd["path"], packed(checks), state, now(), requester))
+                     "revision,criteria_version,state,current_attempt,created_at,requester_session_id,prd_refs)"
+                     " VALUES (?,?,?,?,?,NULL,?,1,1,?,NULL,?,?,?)",
+                     (tid, pid, title, deliverable, prd["path"], packed(checks), state, now(), requester,
+                      packed(refs)))
         self._write_links(conn, tid, links)
         return ticket_dict(self._ticket(conn, {"project_id": pid, "ticket_id": tid}))
 
@@ -850,8 +854,7 @@ class Center:
             return self._planned_view(conn, pid, limit, offset)
         rows = conn.execute("SELECT * FROM tickets WHERE (? IS NULL OR project_id=?) ORDER BY created_at,id LIMIT ? OFFSET ?",
                             (pid, pid, limit, offset))
-        roots, counts = {}, {}
-        items = []
+        roots, items = {}, []
         for row in rows:
             item = ticket_dict(row)
             item["criteria_v"] = item["criteria_version"]
@@ -859,9 +862,10 @@ class Center:
             if root is None:
                 owner = conn.execute("SELECT root FROM projects WHERE id=?", (item["project_id"],)).fetchone()
                 root = roots[item["project_id"]] = owner["root"] if owner is not None else ""
-            item["behind"] = behind_count(root, latest_head_sha(conn, item["id"]), counts)
             items.append(item)
-        return {"columns": list(LIST_COLUMNS), "items": items, "limit": limit, "offset": offset}
+        # `behind` 一次取完再回填（PRD-016）：并发只改取数时机，取值、`items` 顺序与 `?` 兜底不变。
+        # 去重按 `(root, head_sha)`，只在这一页内生效；不跨调用、不落盘。
+        return {"columns": list(LIST_COLUMNS), "items": behind_filled(conn, items, roots), "limit": limit, "offset": offset}
 
     def _planned_view(self, conn, pid, limit, offset):
         """池子视图（PRD-014 R6）：按依赖层数升序，每张带 claimable 与 blocked_by。
@@ -874,7 +878,7 @@ class Center:
                             " ORDER BY created_at,id", (PLANNED_STATE, pid, pid)).fetchall()
         depths = dependency_depths(conn, [row["id"] for row in rows])
         ordered = sorted(rows, key=lambda row: (depths.get(row["id"], 0), row["created_at"], row["id"]))
-        roots, counts, items = {}, {}, []
+        roots, items = {}, []
         for row in ordered:
             item = ticket_dict(row)
             item["criteria_v"] = item["criteria_version"]
@@ -882,7 +886,7 @@ class Center:
             if root is None:
                 owner = conn.execute("SELECT root FROM projects WHERE id=?", (item["project_id"],)).fetchone()
                 root = roots[item["project_id"]] = owner["root"] if owner is not None else ""
-            item["behind"] = behind_count(root, latest_head_sha(conn, item["id"]), counts)
+            item["behind"] = "?"  # 先占位再回填：这个键在每条里的位置与改造前一致
             pending = pending_blockers(conn, item["id"])
             item["blocked_by"] = [blocker["id"] for blocker in pending]
             item["claimable"] = item["state"] in CLAIMABLE_STATES and not pending
@@ -890,7 +894,7 @@ class Center:
             item["criteria_n"] = len(item["criteria"])
             items.append(item)
         return {"columns": list(LIST_COLUMNS) + list(PLANNED_COLUMNS),
-                "items": items[offset:offset + limit], "limit": limit, "offset": offset}
+                "items": behind_filled(conn, items, roots)[offset:offset + limit], "limit": limit, "offset": offset}
 
     def _unchanged_prd(self, conn, ticket, attempt=None):
         """这次动作依据的那一版 PRD 有没有变。
@@ -1528,6 +1532,21 @@ class Center:
         previous_state = ticket["state"]
         project = self._project(conn, ticket["project_id"])
         prd = fingerprint(project["root"], text(data, "prd_path"))
+        if "prd_refs" in data:
+            validated_refs = validate_prd_refs(data["prd_refs"], prd["path"], project["root"])
+            stored_refs = packed(validated_refs)
+        elif prd["path"] != ticket["prd_path"]:
+            existing_refs = json_column(ticket["prd_refs"], "prd_refs", f"ticket {ticket['id']}", as_list=True)
+            if existing_refs:
+                try:
+                    validate_prd_refs(existing_refs, prd["path"], project["root"])
+                except Problem as exc:
+                    raise Problem("INVALID_PRD_REF",
+                                  f"existing prd_refs {existing_refs} do not match new prd_path {prd['path']}: "
+                                  f"{exc}; pass corrected prd_refs or [] in this revise_ticket; nothing was written")
+            stored_refs = ticket["prd_refs"]
+        else:
+            stored_refs = ticket["prd_refs"]
         links = link_payload(data)
         # planned 单排队期间不取指纹（PRD-014 R2.4）：改了路径也留 NULL，claim 时才定格。
         frozen_sha256 = None if ticket["state"] == PLANNED_STATE else prd["sha256"]
@@ -1544,9 +1563,9 @@ class Center:
                 # 不作废不等于什么都不说：回执点明要叫谁、为什么叫。消息发不发归协调会话。
                 must_wake = {"session_id": in_flight["session_id"], "attempt_id": in_flight["id"],
                              "criteria_version": {"from": version_from, "to": version_to}}
-        conn.execute("UPDATE tickets SET prd_path=?,prd_sha256=?,criteria=?,deliverable=?,criteria_version=?"
-                     " WHERE id=?",
-                     (prd["path"], frozen_sha256, packed(checks), deliverable, version_to, ticket["id"]))
+        conn.execute("UPDATE tickets SET prd_path=?,prd_sha256=?,criteria=?,deliverable=?,criteria_version=?,"
+                     "prd_refs=? WHERE id=?",
+                     (prd["path"], frozen_sha256, packed(checks), deliverable, version_to, stored_refs, ticket["id"]))
         if in_flight is not None:
             # 在飞尝试上的那一份也换掉：`_unchanged_prd()` 比的是 attempt 上的值，只改工单行
             # 会让「改文件 → revise_ticket → 接着提交」这条文档承诺的路必然报 STALE_PRD
@@ -1569,7 +1588,8 @@ class Center:
                 "criteria_version": {"from": version_from, "to": version_to},
                 "must_wake": must_wake,
                 "reason": reason, "prd_path": prd["path"],
-                "prd_sha256": frozen_sha256, "criteria": checks, "deliverable": deliverable}
+                "prd_sha256": frozen_sha256, "criteria": checks, "deliverable": deliverable,
+                "prd_refs": json_column(stored_refs, "prd_refs", f"ticket {ticket['id']}", as_list=True)}
 
     def _cancel_ticket(self, conn, data):
         ticket = self._ticket(conn, data)
@@ -2055,3 +2075,127 @@ def unreadable_message(operation, exc):
     if path:
         detail += f"（path={path}）"
     return f"{operation}: Invalid input or inaccessible local path — {detail}"
+
+
+# ── `behind` 的批量取数（PRD-016 R1 / R4 / R5）───────────────
+# 为什么放在文件末尾、不搬到 `behind_count` 旁边：`task_center/core.py` 的行号被
+# `PRD-016` 与 `tasks/` 里的引用按数字指着，`tools/ref_gate.py` 逐条核对「该行非空」。
+# 在中间插一段，后面所有 `core.py:NNN` 就都漂了，而 PRD 是这张单的依据（改它等于换依据）。
+# 所以这里只追加，不改上面任何一行的位置。
+
+# 默认并发度：与 `task_center/probe.py` 的 `DEFAULT_JOBS` 同源。写死 8 而不是按 CPU 数
+# 自适应：自适应会让两台机器上的验收数对不上（PRD-016 §11 D2）。
+BEHIND_JOBS = 8
+# 只留一个运维口子（临时改小来排查），不参与验收口径；非正整数一律按默认值走。
+BEHIND_JOBS_ENV = "TASK_CENTER_BEHIND_JOBS"
+
+
+def behind_workers():
+    """并发度：默认 `BEHIND_JOBS`，环境变量给了正整数才覆盖。"""
+    raw = (os.environ.get(BEHIND_JOBS_ENV) or "").strip()
+    return int(raw) if raw.isdigit() and int(raw) > 0 else BEHIND_JOBS
+
+
+def behind_counts(pairs, jobs=None):
+    """一批 `behind` 一次取完：按 `(root, head_sha)` 去重后并发，结果按入参原序回填。
+
+    为什么并发：这条成本是「进程启动次数 × 每次启动的固定开销」，不是「算得慢」——
+    单次 `git rev-parse HEAD` 24 ms、`git rev-list --count` 27 ms（PRD-016 §1），改 SQL、
+    加索引都动不了这个数。只读并发是安全的：`rev-list` 不写索引、不抢 `index.lock`。
+
+    去重留着，但**只在这一批里生效**：同一个 head 被两张单引用时只跑一次进程，不跨调用、
+    不落盘。把结果留到进程外就会让同一个 head 在相邻两次调用里给出两个值，而那正是
+    `PRD-013` AC12 已验收的 `?` / 整数语义被悄悄换掉的入口（PRD-016 §3 第 3 条）。
+
+    失败隔离：单条 git 失败或超时只让该条变 `?`，同批其余照常返回，本函数自己不抛异常——
+    「失败被吞成 0」与「一条失败把整页撏掉」是同一个病灶的两面，都会让 `?` 变成假话。
+
+    并发度退化成 1 时结果一模一样（用例钉住这一点）：并发只是取数时机，不是另一种算法。
+    """
+    # 就地 import：往上加一行，`core.py:NNN` 那批引用就整体漂一行（见本节开头的说明）。
+    from concurrent.futures import ThreadPoolExecutor
+    wanted = [(str(root), head_sha) for root, head_sha in pairs]
+    unique, seen = [], set()
+    for key in wanted:
+        if key[1] and key not in seen:
+            seen.add(key)
+            unique.append(key)
+    values = {}
+    if unique:
+        workers = max(1, min(jobs or behind_workers(), len(unique)))
+        if workers == 1:
+            for key in unique:
+                values[key] = _behind_one(*key)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                # `map` 按入参顺序给结果，下面回填用的正是这个顺序（不是完成顺序）。
+                finished = pool.map(_behind_one, [key[0] for key in unique], [key[1] for key in unique])
+                for key, value in zip(unique, finished):
+                    values[key] = value
+    return [values[key] if key in values else "?" for key in wanted]
+
+
+def _behind_one(root, head_sha):
+    """并发里跑一条 `behind`：任何意外都只让这一条变 `?`，不向上抛。"""
+    try:
+        return behind_count(root, head_sha)
+    except Exception:  # noqa: BLE001 - 单条的意外不该撏掉整页
+        return "?"
+
+
+def behind_filled(conn, items, roots):
+    """把 `items` 每条的 `behind` 一次取完并就地回填，返回同一个列表。
+
+    取数入口仍然只有 `behind_count` 一处（PRD-016 R5）：这里只负责「哪些 `(root, head_sha)`
+    要问」，怎么算、算不出来怎么兑底都在 `behind_count` 里，没有第二份副本。
+    `roots` 是「项目号 → 登记根」，调用方在循环里已经攒好；缺项按空串算，与逐条调用时的
+    兑底一致（登记不上项目的老工单仍然是 `?`，不是 0）。
+    """
+    pairs = [(roots.get(item["project_id"], ""), latest_head_sha(conn, item["id"])) for item in items]
+    for item, behind in zip(items, behind_counts(pairs)):
+        item["behind"] = behind
+    return items
+
+
+# PRD 引用（PRD-001 v0.13 §9a / AC17）：`PRD-<三位编号>#<R|AC><两位编号>`。
+PRD_REF_PATTERN = re.compile(r"^PRD-(\d{3})#(R|AC)(\d{2})$")
+PRD_FILE_NUMBER = re.compile(r"PRD-(\d{3})(?!\d)")
+
+
+def validate_prd_refs(value, prd_path, root):
+    """校验工单的 `prd_refs`；非法时统一报 `INVALID_PRD_REF`，调用方在写任何业务行之前调用。"""
+    def fail(detail):
+        raise Problem("INVALID_PRD_REF", f"{detail}；nothing was written")
+
+    if not isinstance(value, list) or len(value) > 50:
+        fail("prd_refs must be an array of 0 to 50 strings")
+    file_numbers = PRD_FILE_NUMBER.findall(Path(prd_path).name)
+    file_number = file_numbers[0] if file_numbers else None
+    seen = set()
+    for index, item in enumerate(value):
+        if not isinstance(item, str):
+            fail(f"prd_refs[{index}] must be a string, got {type(item).__name__}")
+        match = PRD_REF_PATTERN.fullmatch(item)
+        if match is None:
+            fail(f"prd_refs[{index}] {item!r} does not match PRD-<three digits>#<R|AC><two digits>")
+        if file_number is None or match.group(1) != file_number:
+            fail(f"{item} does not match prd_path {prd_path} "
+                 f"(filename PRD number: {('PRD-' + file_number) if file_number else 'missing'})")
+        if item in seen:
+            fail(f"{item} is duplicated in prd_refs")
+        seen.add(item)
+    if not value:
+        return []
+    try:
+        content = (Path(root) / prd_path).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        fail(f"cannot read prd_path {prd_path} to verify prd_refs: {type(exc).__name__}: {exc}")
+    lines = content.splitlines()
+    for item in value:
+        entry = item.split("#", 1)[1]
+        table = re.compile(r"^\|\s*" + re.escape(entry) + r"\s*\|")
+        heading = re.compile(r"^#{2,4}\s*" + re.escape(entry) + r"(\s|：|:|$)")
+        if not any(table.match(line) or heading.match(line) for line in lines):
+            fail(f"{item} is not defined in {prd_path} "
+                 f"(expected a Markdown table row | {entry} | or a level 2-4 heading {entry})")
+    return list(value)

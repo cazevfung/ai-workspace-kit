@@ -1,14 +1,14 @@
 #!/usr/bin/env python
 """验收通过后自动合并：跑通全量测试才合，红了回滚到预合并 tag。
 
-用法（仓库根 {{WORKSPACE}}）：
+用法（仓库根 D:/AI工作区）：
 
     python tools/auto_merge.py --list
     python tools/auto_merge.py --ticket AW-018 [--branch ticket/AW-018] [--target master] [--dry-run]
     python tools/auto_merge.py --ticket AW-018 --record-only
 
 测试命令按项目配：`tools/merge-projects.json` 按 `project_id` 索引，一个项目一条
-（`test_command` 一条命令，或 `test_glob` + `test_argv` 一个 glob 里的文件逐个跑）。
+（`test_command` 一条命令，或 `test_glob` + `test_argv` 一个 glob 里的文件逐个并行跑）。
 没登记的项目仍跑缺省的 `python tools/run_tests.py`——缺省这条不是可选项：为了
 「支持别的项目」把它改成空跑，等于闸门形同虚设。缺省也跑不起来时（仓库里没那份
 脚本、也没登记），报的是「这个项目没配测试命令」，不是「测试失败」。
@@ -63,6 +63,11 @@
    `TEST_GLOB_EMPTY`（配了 glob，一个文件都没匹配到）。它们都不是「测试红」。
 6. 绿了在真实检出上 `git merge --no-ff <branch>`；合并后再跑一次全量测试，
    再红就 `git reset --hard <tag>` 回滚。
+   例外（PRD-017 R1）：若预演合并结果树的 tree sha 与真实合并结果树相同，
+   且已跟踪改动只在收尾包三路径（`tasks/closing-*.md`、`tasks/round.md`、
+   `tasks/rounds.md`）内（或没有改动），则跳过第二次全量测试、沿用预演那次
+   汇总写进合并记录，并在输出里打印跳过依据；树不同、有其它已跟踪改动或
+   无法核对时照旧跑第二遍并保留失败回滚。`--record-only` 不受此例外影响。
 7. 成功：先过**写记录前的 schema 闸门**（合并把 `SCHEMA_VERSION` 推高了就先做文件层快照、
    用合并后的代码在正式库上 `migrate`、再把进程里那份 `task_center` 重新载入），
    然后调 `merge_ticket` 写回记录，再清理工作树与分支（同 `--record-only` 第 6 步）。
@@ -124,6 +129,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -170,6 +176,10 @@ TEST_COMMAND_MISSING = "TEST_COMMAND_MISSING"
 TEST_GLOB_EMPTY = "TEST_GLOB_EMPTY"
 MERGE_CONFIG_INVALID = "MERGE_CONFIG_INVALID"
 
+# glob 并行：默认固定 4 worker（PRD-017 D2，不按 CPU 自适应），可用参数或环境变量覆盖。
+GLOB_WORKERS_DEFAULT = 4
+GLOB_WORKERS_ENV = "AUTO_MERGE_GLOB_WORKERS"
+
 
 class TestPlan:
     """一个项目这次要跑的测试命令。三种形状，只描述不执行。
@@ -177,7 +187,8 @@ class TestPlan:
     - `default`：仓库里有 `tools/run_tests.py`（本工作区各项目的老约定），用解释器跑它；
     - `command`：一条命令。字符串按当前平台默认 shell 跑（项目自己写循环用这种），
       数组按 argv 直接执行（没有 shell，引号与管道都交给调用方）；
-    - `glob`：一个 glob 里的每个文件都用 `base_argv + [文件]` 跑一遍，第一个非零就停。
+    - `glob`：一个 glob 里的每个文件都用 `base_argv + [文件]` 起独立进程跑；按固定有界
+      并发（默认 4 worker，可用参数或环境变量覆盖）同时跑，输出按匹配文件排序拼接。
       鸿蒙客户端那种「tests/*.test.mjs 各自一个脚本」的项目用这一种，不必在配置里逐个点名。
     """
 
@@ -198,7 +209,7 @@ class TestPlan:
             shown = self.command if isinstance(self.command, str) else " ".join(self.command)
             body = f"`{shown}`（{self.origin}）"
         else:
-            body = f"`{' '.join(self.base_argv)}` 逐个跑 {self.glob}（{self.origin}）"
+            body = f"`{' '.join(self.base_argv)}` 并行跑 {self.glob}（{self.origin}）"
         return f"项目 {self.project_id}：{body}"
 
 
@@ -493,7 +504,7 @@ def _summarise(output: str) -> str:
     return summary
 
 
-def run_tests_in(where, *, plan, python, env, timeout=1800, step=STEP_PREVIEW):
+def run_tests_in(where, *, plan, python, env, timeout=1800, step=STEP_PREVIEW, glob_workers=None):
     """按这个项目的计划跑测试，返回 (是否通过, 汇总行, 完整输出)。
 
     三件事必须分开，因为人拿到之后要做的事完全不同：
@@ -508,7 +519,7 @@ def run_tests_in(where, *, plan, python, env, timeout=1800, step=STEP_PREVIEW):
                 f"这个项目没配测试命令：{where} 里既没有 `{DEFAULT_TEST_SCRIPT}`，"
                 f"`{MERGE_CONFIG.name}` 里也没有 {plan.project_id} 这一条。",
                 f"在 `{MERGE_CONFIG}` 的 projects 下给 {plan.project_id} 登记一条真能跑的测试命令"
-                "（test_command 一条，或 test_glob + test_argv 逐个跑）；该项目的测试入口与"
+                "（test_command 一条，或 test_glob + test_argv 并行跑）；该项目的测试入口与"
                 "本工作区不一样时不许改成空跑——缺省这条就是闸门本身。",
                 code=NO_TEST_COMMAND,
             )
@@ -528,7 +539,9 @@ def run_tests_in(where, *, plan, python, env, timeout=1800, step=STEP_PREVIEW):
                 "或把该项目的测试目录恢复回来再跑。",
                 code=TEST_GLOB_EMPTY,
             )
-        return _run_glob(where, plan, matches, env=env, timeout=timeout, step=step)
+        return _run_glob(
+            where, plan, matches, env=env, timeout=timeout, step=step, workers=glob_workers
+        )
 
     try:
         proc = subprocess.run(
@@ -577,43 +590,110 @@ def run_tests_in(where, *, plan, python, env, timeout=1800, step=STEP_PREVIEW):
     return proc.returncode == 0, summary, output
 
 
-def _run_glob(where, plan, matches, *, env, timeout, step):
-    """glob 一个文件一个进程：第一个非零就停，且点名是哪个文件。"""
-    total = len(matches)
-    chunks = []
-    for index, path in enumerate(matches, start=1):
+def _resolve_glob_workers(workers, env, step):
+    """glob 并行 worker 数：参数优先，其次环境变量，缺省固定 4（不做 CPU 自适应）。"""
+    raw = workers
+    if raw is None and env:
+        raw = env.get(GLOB_WORKERS_ENV)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        raw = os.environ.get(GLOB_WORKERS_ENV)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return GLOB_WORKERS_DEFAULT
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise Fail(
+            step,
+            f"glob 并行 worker 数不是整数：{raw!r}。",
+            f"把 {GLOB_WORKERS_ENV} 去掉或改成正整数（默认 {GLOB_WORKERS_DEFAULT}）。",
+        )
+    if value < 1:
+        raise Fail(
+            step,
+            f"glob 并行 worker 数必须 >= 1：{value}。",
+            f"把 {GLOB_WORKERS_ENV} 去掉或改成正整数（默认 {GLOB_WORKERS_DEFAULT}）。",
+        )
+    return value
+
+
+def _run_glob(where, plan, matches, *, env, timeout, step, workers=None):
+    """glob 一个文件一个独立进程：有界并发跑完所有文件，按文件排序拼接输出。
+
+    默认固定 4 worker（可用参数或环境变量覆盖）。任一文件非零整体失败，汇总里点名
+    每个失败文件与退出码，并准确列出通过/失败文件数；命令缺失与超时保持原来的
+    Fail 口径。每个文件进程用各自的临时目录，互不污染。
+    """
+    where = Path(where)
+    ordered = sorted(matches, key=lambda path: Path(path).relative_to(where).as_posix())
+    total = len(ordered)
+    worker_count = max(1, min(_resolve_glob_workers(workers, env, step), total))
+
+    def run_one(index, path):
         relpath = path.relative_to(where).as_posix()
         argv = [*plan.base_argv, relpath]
-        try:
-            proc = subprocess.run(
-                argv,
-                cwd=str(where),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=git_env(env),
-                timeout=timeout,
-            )
-        except FileNotFoundError as exc:
+        with tempfile.TemporaryDirectory(prefix="auto-merge-glob-") as scratch:
+            child_env = git_env({**(env or {}), "TEMP": scratch, "TMP": scratch, "TMPDIR": scratch})
+            try:
+                proc = subprocess.run(
+                    argv,
+                    cwd=str(where),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=child_env,
+                    timeout=timeout,
+                )
+            except FileNotFoundError as exc:
+                return {"index": index, "relpath": relpath, "status": "missing", "argv0": argv[0], "error": str(exc)}
+            except subprocess.TimeoutExpired:
+                return {"index": index, "relpath": relpath, "status": "timeout"}
+        return {
+            "index": index,
+            "relpath": relpath,
+            "status": "done",
+            "returncode": proc.returncode,
+            "output": (proc.stdout or "") + (proc.stderr or ""),
+        }
+
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        futures = [pool.submit(run_one, index, path) for index, path in enumerate(ordered, start=1)]
+        results = [future.result() for future in futures]
+
+    for result in results:
+        if result["status"] == "missing":
             raise Fail(
                 step,
-                f"这个项目配的测试命令跑不起来：找不到可执行文件 {argv[0]}（{exc}）。",
+                f"这个项目配的测试命令跑不起来：找不到可执行文件 {result['argv0']}（{result['error']}）。",
                 f"核对 `{MERGE_CONFIG}` 里 {plan.project_id} 的 test_argv 第一段是不是本机装了的命令。",
                 code=TEST_COMMAND_MISSING,
             )
-        except subprocess.TimeoutExpired:
+        if result["status"] == "timeout":
             raise Fail(
                 step,
-                f"跑 {relpath} 超过 {timeout} 秒没有返回，已中止等待。",
+                f"跑 {result['relpath']} 超过 {timeout} 秒没有返回，已中止等待。",
                 "先手动跑这一个文件看它卡在哪；修好前不要合并。",
             )
-        chunks.append(f"--- {relpath}（第 {index}/{total} 个）\n")
-        chunks.append((proc.stdout or "") + (proc.stderr or ""))
-        if proc.returncode != 0:
-            output = "".join(chunks)
-            return False, f"{plan.glob}：第 {index}/{total} 个失败（{relpath}，退出码 {proc.returncode}）", output
+
+    chunks = []
+    passed = 0
+    failed = []
+    for result in results:
+        relpath = result["relpath"]
+        chunks.append(f"--- {relpath}（第 {result['index']}/{total} 个）\n")
+        chunks.append(result["output"])
+        if result["returncode"] != 0:
+            failed.append((relpath, result["returncode"]))
+        else:
+            passed += 1
     output = "".join(chunks)
+    if failed:
+        detail = "、".join(f"{relpath}（退出码 {code}）" for relpath, code in failed)
+        summary = (
+            f"{plan.glob}：共 {total} 个文件，通过 {passed} 个、失败 {len(failed)} 个；"
+            f"失败文件：{detail}"
+        )
+        return False, summary, output
     return True, f"{plan.glob}：{total}/{total} 个文件通过", output
 
 
@@ -1001,6 +1081,31 @@ def tracked_entry_paths(entry: str) -> list[str]:
 # 以前这件事只在第 6 步真合并时才炸：那时回退点已经打了、临时 worktree 合过一次、全量
 # 测试跑了两轮，人看到的却是一句原始 git 报错。这步预检把它提前成一个指名点姓、带补救的
 # 失败，而且**只看只报**——删或搬用户文件不可逆，该由人决定挪到哪。
+
+
+def tracked_changes_outside_closing(repo, env=None, *, step=STEP_MERGE):
+    """已跟踪改动里落在收尾包三路径之外的项；无法核对时返回 `None`。
+
+    跳过第二次全量测试的前提之一是这份列表为空：收尾包三个路径是唯一例外，
+    其它任何已跟踪改动都说明合并后的工作区已经不是预演时被测试的那份内容。
+    `git status` 失败（返回非零）时返回 `None`，调用方按「无法核对」照旧跑第二遍。
+    """
+    proc = git(repo, "status", "--porcelain", step=step, check=False, env=env)
+    if proc.returncode != 0:
+        return None
+    tracked, _untracked, _ignored = split_status(proc.stdout)
+    outside: list[str] = []
+    for line in tracked:
+        paths = tracked_entry_paths(line)
+        if not paths or not all(closing_package_path(path) for path in paths):
+            outside.append(line)
+    return outside
+
+
+def tree_of(repo, ref="HEAD", *, env=None, step=STEP_MERGE) -> str:
+    """取某个提交的 tree sha；取不到时返回空串（调用方按「无法核对」处理）。"""
+    proc = git(repo, "rev-parse", f"{ref}^{{tree}}", step=step, check=False, env=env)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
 def normalize_git_path(path: str) -> str:
@@ -2579,6 +2684,7 @@ def _merge_steps(
     tmp_root = Path(tempfile.mkdtemp(prefix=f"auto-merge-{ticket_id}-"))
     worktree = tmp_root / "wt"
     summary = ""
+    preview_tree = ""
     try:
         git(repo, "worktree", "add", "--detach", str(worktree), target, step=STEP_PREVIEW, env=env)
         merged = git(
@@ -2597,6 +2703,8 @@ def _merge_steps(
                 f"临时 worktree 里合并失败（冲突：{', '.join(conflicted) or '未列出文件'}）。",
                 "先在源分支上解冲突并提交再重跑；目标分支没有被改动。",
             )
+        # 预演合并结果树的 tree sha：真实合并后用它判断两棵树是否相同（PRD-017 R1）。
+        preview_tree = tree_of(worktree, env=env, step=STEP_PREVIEW)
 
         passed, summary, output = run_tests_in(
             worktree, plan=plan, python=python, env=env, step=STEP_PREVIEW,
@@ -2650,21 +2758,36 @@ def _merge_steps(
     }
     write_journal(repo, ticket_id, journal, emit)
 
-    passed, summary, output = run_tests_in(
-        repo, plan=plan, python=python, env=env, step=STEP_MERGE,
-        timeout=test_timeout_in(repo),
-    )
-    emit(output.rstrip())
-    if not passed:
-        git(repo, "reset", "--hard", tag, step=STEP_MERGE, env=env)
-        # 删前把 step 改成 rolled-back：进程被别的方式杀掉时，人看到的最后一句是「回滚过」。
-        clear_journal(repo, ticket_id, emit, mark="rolled-back")
-        raise Fail(
-            STEP_MERGE,
-            f"合并后全量测试失败（{summary}）；已回滚到 {tag}。",
-            f"{target} 已回到合并前 {base[:12]}，回退点 {tag} 仍在。先修测试再重跑。",
+    real_tree = tree_of(repo, env=env, step=STEP_MERGE)
+    skip_second = False
+    skip_detail = ""
+    if preview_tree and real_tree and preview_tree == real_tree:
+        outside = tracked_changes_outside_closing(repo, env=env, step=STEP_MERGE)
+        if outside == []:
+            skip_second = True
+            skip_detail = (
+                f"预演树与真实合并树相同（tree {real_tree[:12]}），且工作区没有收尾包三路径"
+                "（tasks/closing-*.md / tasks/round.md / tasks/rounds.md）之外的已跟踪改动"
+            )
+
+    if skip_second:
+        emit(f"跳过合并后全量测试：{skip_detail}；沿用预演结果：{summary}")
+    else:
+        passed, summary, output = run_tests_in(
+            repo, plan=plan, python=python, env=env, step=STEP_MERGE,
+            timeout=test_timeout_in(repo),
         )
-    emit(f"合并后测试通过：{summary}")
+        emit(output.rstrip())
+        if not passed:
+            git(repo, "reset", "--hard", tag, step=STEP_MERGE, env=env)
+            # 删前把 step 改成 rolled-back：进程被别的方式杀掉时，人看到的最后一句是「回滚过」。
+            clear_journal(repo, ticket_id, emit, mark="rolled-back")
+            raise Fail(
+                STEP_MERGE,
+                f"合并后全量测试失败（{summary}）；已回滚到 {tag}。",
+                f"{target} 已回到合并前 {base[:12]}，回退点 {tag} 仍在。先修测试再重跑。",
+            )
+        emit(f"合并后测试通过：{summary}")
     journal["step"] = "tests-passed"
     write_journal(repo, ticket_id, journal, emit)
 

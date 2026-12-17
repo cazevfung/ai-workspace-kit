@@ -36,13 +36,20 @@ schema 4 那次改动让 tools 下 7 项变红，却因为没人跑而没被发�
 
 并行不改退出码语义：任一处红、目录缺失、发现 0 项、有目录未声明，整体都是 1；
 汇总行仍然分别打两处的用例数、合计，并额外列出「红在哪一处、哪几条用例」。
-排查单处问题时用 `--serial` 退回同进程串行（老路径保留为 `run_suites`）。
+
+PRD-017 R3 又把每处 suite 内部也改成按测试文件并行：每处内部起固定默认 4 个
+worker（`RUN_TESTS_WORKERS` 环境变量或 `--workers N` 可覆盖），每个测试文件一个
+独立子进程、一个独立临时目录（TEMP/TMP/TMPDIR 指到各自的目录），各文件输出先
+写进各自的临时文件，跑完后按文件名排序整块打印，不交错。退出码、两处用例数、
+合计、失败清单与自检语义全部沿用原口径。排查单处问题时用 `--serial` 退回同进程
+串行（老路径保留为 `run_suites`），退回后内部也不再起文件子进程。
 
 用法（在仓库根 {{WORKSPACE}}）：
 
-    python tools/run_tests.py           # 默认：两处并行
-    python tools/run_tests.py -v        # 逐个用例名
-    python tools/run_tests.py --serial  # 串行：排查时用，看输出先后关系
+    python tools/run_tests.py             # 默认：两处并行，每处内部按文件并行（4 worker）
+    python tools/run_tests.py -v          # 逐个用例名
+    python tools/run_tests.py --workers 2 # 调小每处内部的 worker 数
+    python tools/run_tests.py --serial    # 串行：排查时用，看输出先后关系
 
 退出码：全部通过 0；任一处有失败/错误、目录缺失、发现 0 项、或有未声明的测试目录，都是 1。
 """
@@ -54,7 +61,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import traceback
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -69,6 +78,12 @@ SUITES = (
     ("tests/", ROOT / "tests", "test_*.py"),
     ("tools/", ROOT / "tools", "test_*.py"),
 )
+
+# 每处 suite 内部按测试文件并行的 worker 数：PRD-017 D2 定为固定默认 4
+# （不按 CPU 数自适应，否则两台机器验收时对不出同一个基准数）。
+# 参数或环境变量 RUN_TESTS_WORKERS 可以覆盖它。
+WORKERS_DEFAULT = 4
+WORKERS_ENV = "RUN_TESTS_WORKERS"
 
 # 自检扫描时跳过的目录名：版本库、其他工作树、隔离试点材料、字节码缓存、
 # 本地数据库、编辑器配置。这些地方的 test_*.py 不是本仓库的测试。
@@ -151,6 +166,56 @@ def discover(path: Path, pattern: str) -> unittest.TestSuite:
     return loader.discover(str(path), pattern=pattern, top_level_dir=str(path))
 
 
+def resolve_workers(workers=None, env=None) -> int:
+    """文件级并行的 worker 数：参数优先，其次环境变量，缺省固定 4。
+
+    和 auto_merge 的 glob 并行同一把尺：不按 CPU 数自适应；非法值直接报错，
+    不悄悄退回默认值，免得验收时以为用了自己传的数。纯函数，好写测试。
+    """
+    raw = workers
+    if raw is None or str(raw).strip() == "":
+        source = os.environ if env is None else env
+        raw = source.get(WORKERS_ENV)
+    if raw is None or str(raw).strip() == "":
+        return WORKERS_DEFAULT
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        raise ValueError(
+            f"文件级并行 worker 数不是整数：{raw!r}。"
+            f"把 {WORKERS_ENV} / --workers 去掉或改成正整数（默认 {WORKERS_DEFAULT}）。"
+        )
+    if value < 1:
+        raise ValueError(
+            f"文件级并行 worker 数必须 >= 1：{value}。"
+            f"把 {WORKERS_ENV} / --workers 改成正整数（默认 {WORKERS_DEFAULT}）。"
+        )
+    return value
+
+
+def discover_test_files(path, pattern: str) -> list[Path]:
+    """列出 unittest discover 真会跑到的每个测试文件（已排序、绝对路径）。
+
+    unittest discover 只在子目录是包（有 `__init__.py`）时往下递归，所以这里也
+    只进包目录——与 `_reachable_by_discover` 同一口径。非包目录里的 test_*.py
+    本来就不会被测到，留给「未声明测试目录」自检去报。
+    """
+    path = Path(path).resolve()
+    found: list[Path] = []
+
+    def walk(directory: Path) -> None:
+        entries = sorted(directory.iterdir(), key=lambda item: item.name)
+        for entry in entries:
+            if entry.is_file() and fnmatch.fnmatch(entry.name, pattern):
+                found.append(entry.resolve())
+        for entry in entries:
+            if entry.is_dir() and (entry / "__init__.py").is_file():
+                walk(entry)
+
+    walk(path)
+    return sorted(found, key=lambda item: item.relative_to(path).as_posix())
+
+
 def report_undeclared(root: Path, suites, stream) -> bool:
     """自检：有 test_*.py 却没进 SUITES 的目录。返回 True 表示有失败。"""
     declared = [Path(path).relative_to(root).as_posix() for _, path, _ in suites]
@@ -196,6 +261,236 @@ def run_one_suite(label: str, path, pattern: str, verbosity: int = 1, stream=Non
     }
 
 
+def run_one_file(file_path, top_level, verbosity: int = 1, stream=None) -> dict:
+    """在一个独立子进程里发现并跑单个测试文件，返回这一文件的结论。
+
+    与 run_one_suite 的区别只有发现范围：这里只发现 file_path 这一个文件，
+    total 为 0 时不算失败（一个空文件本身没红），整处 suite 会不会因为 0 项
+    红掉由 run_one_suite_parallel_files 汇总后统一判。
+    """
+    stream = stream if stream is not None else sys.stdout
+    file_path = Path(file_path).resolve()
+    top_level = Path(top_level).resolve()
+    if str(top_level) not in sys.path:
+        sys.path.insert(0, str(top_level))
+    loader = unittest.TestLoader()
+    # 按相对 suite 顶层的模块名加载这一个文件（包内文件是 pkg.test_x），
+    # 与整处 discover 得到的模块名与用例数保持同一口径。
+    rel = file_path.relative_to(top_level)
+    module_name = ".".join(rel.with_suffix("").parts)
+    suite = loader.loadTestsFromName(module_name)
+    total = suite.countTestCases()
+    if total == 0:
+        return {"total": 0, "ok": True, "bad": 0, "failed_ids": []}
+    result = unittest.TextTestRunner(stream=stream, verbosity=verbosity).run(suite)
+    bad_cases = list(result.failures) + list(result.errors)
+    return {
+        "total": total,
+        "ok": result.wasSuccessful(),
+        "bad": len(bad_cases),
+        "failed_ids": [case.id() for case, _ in bad_cases],
+    }
+
+
+def _file_child_argv(root, file_path, top_level, pattern, verbosity: int, report_path) -> list[str]:
+    """拼出「只跑一个测试文件并留下结论文件」的子进程命令行。"""
+    return [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        FILE_CHILD_FLAG,
+        "--root", str(Path(root).resolve()),
+        "--file", str(Path(file_path).resolve()),
+        "--top-level", str(Path(top_level).resolve()),
+        "--pattern", pattern,
+        "--verbosity", str(verbosity),
+        "--report", str(report_path),
+    ]
+
+
+def _file_child_main(argv: list[str]) -> int:
+    """单个测试文件的子进程入口：stdout 被父进程重定向到私有临时文件。"""
+    args = [item for item in argv if item != FILE_CHILD_FLAG]
+    opts = dict(zip(args[0::2], args[1::2]))
+    root = Path(opts["--root"])
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError):
+        pass
+    try:
+        info = run_one_file(
+            Path(opts["--file"]),
+            Path(opts["--top-level"]),
+            verbosity=int(opts["--verbosity"]),
+            stream=sys.stdout,
+        )
+    except Exception as exc:  # 加载失败也必须留下可读结论，不能被当成没跑到
+        traceback.print_exc(file=sys.stdout)
+        info = {
+            "total": 0,
+            "ok": False,
+            "bad": 1,
+            "failed_ids": [f"{Path(opts['--file']).name}（加载失败：{type(exc).__name__}）"],
+        }
+    Path(opts["--report"]).write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
+    return 0 if info["ok"] else 1
+
+
+def run_one_suite_parallel_files(
+    label: str,
+    path,
+    pattern: str,
+    root,
+    verbosity: int = 1,
+    stream=None,
+    workers=None,
+) -> dict:
+    """跑一处 suite，但内部按测试文件并行（每文件一个独立子进程）。
+
+    输出按块归属：每个文件子进程把 stdout/stderr 写进自己的临时文件，父进程等
+    全部跑完再按文件名排序整块打印；每个文件还有自己的 TEMP/TMP/TMPDIR 目录，
+    tempfile 不会落到别个文件的目录里。结论走各自的 JSON 报告，不解析人看的
+    输出；任一文件失败（或没留下结论）都汇总成这一处失败。
+    """
+    stream = stream if stream is not None else sys.stdout
+    path = Path(path)
+    if not path.is_dir():
+        print(f"\n=== {label}（目录缺失）===", file=stream, flush=True)
+        print(f"失败：{label} 声明的测试目录不存在：{path}", file=stream)
+        print("这一处一个用例都没跑到，不能当作通过。", file=stream, flush=True)
+        return {"total": None, "ok": False, "bad": 0, "failed_ids": []}
+
+    files = discover_test_files(path, pattern)
+    if not files:
+        print(f"\n=== {label} (0 项) ===", file=stream, flush=True)
+        print(
+            f"失败：{label} 发现 0 项用例（目录在，但没有任何匹配 {pattern} 的文件）。",
+            file=stream,
+            flush=True,
+        )
+        return {"total": 0, "ok": False, "bad": 0, "failed_ids": []}
+
+    worker_count = resolve_workers(workers)
+    pool_size = max(1, min(worker_count, len(files)))
+    root = Path(root).resolve()
+    base = path.resolve()
+    rows = []
+    with tempfile.TemporaryDirectory(prefix="run-suite-") as tmpdir:
+        tmp = Path(tmpdir)
+
+        def run_file(index: int, file_path: Path) -> dict:
+            rel = file_path.relative_to(base).as_posix()
+            out_path = tmp / f"{index}.out"
+            report_path = tmp / f"{index}.report.json"
+            file_tmp = tmp / f"tmp-{index}"
+            file_tmp.mkdir(parents=True, exist_ok=True)
+            env = os.environ.copy()
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONUNBUFFERED"] = "1"
+            for key in ("TEMP", "TMP", "TMPDIR"):
+                env[key] = str(file_tmp)
+            try:
+                with open(out_path, "wb") as handle:
+                    proc = subprocess.Popen(
+                        _file_child_argv(root, file_path, base, pattern, verbosity, report_path),
+                        stdout=handle,
+                        stderr=subprocess.STDOUT,
+                        cwd=str(root),
+                        env=env,
+                    )
+                    returncode = proc.wait()
+                error = None
+            except Exception as exc:  # 起不来或等待失败也算这个文件失败，不静默跳过
+                returncode = None
+                error = f"{type(exc).__name__}: {exc}"
+            text = ""
+            if out_path.is_file():
+                text = out_path.read_text(encoding="utf-8", errors="replace")
+            info = None
+            if report_path.is_file():
+                try:
+                    info = json.loads(report_path.read_text(encoding="utf-8"))
+                except ValueError:
+                    info = None
+            return {
+                "rel": rel,
+                "text": text,
+                "returncode": returncode,
+                "error": error,
+                "info": info,
+            }
+
+        with ThreadPoolExecutor(max_workers=pool_size) as pool:
+            rows = list(pool.map(lambda pair: run_file(*pair), enumerate(files)))
+
+    total = 0
+    ok = True
+    bad = 0
+    failed_ids: list[str] = []
+    blocks: list[tuple[str, str]] = []
+    crash_notes: list[str] = []
+    for row in rows:
+        rel = row["rel"]
+        text = row["text"]
+        if text:
+            blocks.append((rel, text))
+        else:
+            blocks.append((rel, ""))
+        info = row["info"]
+        if row["error"] is not None:
+            crash_notes.append(f"失败：{rel} 的子进程没起来：{row['error']}")
+            info = {
+                "total": 0,
+                "ok": False,
+                "bad": 1,
+                "failed_ids": [f"{rel}（子进程没起来）"],
+            }
+        elif info is None:
+            crash_notes.append(
+                f"失败：{rel} 的子进程退出码 {row['returncode']}，没留下结论文件（可能中途崩了）。"
+            )
+            info = {
+                "total": 0,
+                "ok": False,
+                "bad": 1,
+                "failed_ids": [f"{rel}（子进程无结论）"],
+            }
+        elif row["returncode"] != 0 and info.get("ok"):
+            # 进程退出码非零，报告却说通过：不能吞，按失败算。
+            info = dict(info)
+            info["ok"] = False
+            info["bad"] = max(1, info.get("bad", 0))
+            info.setdefault("failed_ids", []).append(
+                f"{rel}（子进程退出码 {row['returncode']}）"
+            )
+        total += info.get("total") or 0
+        ok = ok and bool(info.get("ok"))
+        bad += info.get("bad") or 0
+        failed_ids.extend(info.get("failed_ids") or [])
+
+    print(f"\n=== {label} ({total} 项) ===", file=stream, flush=True)
+    for rel, text in blocks:
+        print(f"--- {rel} ---", file=stream, flush=True)
+        if text:
+            print(text, end="" if text.endswith("\n") else "\n", file=stream, flush=True)
+    for note in crash_notes:
+        print(note, file=stream, flush=True)
+    if total == 0 and ok:
+        print(
+            f"失败：{label} 发现 0 项用例（目录在，但其中没有任何可跑的用例）。",
+            file=stream,
+            flush=True,
+        )
+        return {"total": 0, "ok": False, "bad": 0, "failed_ids": []}
+    return {
+        "total": total,
+        "ok": ok,
+        "bad": bad,
+        "failed_ids": failed_ids,
+    }
+
+
 def summarize(rows, stream, preflight_failed: bool = False) -> int:
     """打汇总：每处的用例数与结论、合计、以及红在哪几条用例上。返回退出码。"""
     grand = sum(total for _, total, _ in rows if total)
@@ -237,11 +532,13 @@ def run_suites(root: Path, suites, verbosity: int = 1, stream=None) -> int:
 
 # 子进程入口的开关：并行时父进程用它把「只跑一处」的活派给子进程。
 CHILD_FLAG = "--one-suite"
+# 每处内部按文件并行时，再起一层只跑一个测试文件的子进程。
+FILE_CHILD_FLAG = "--one-file"
 
 
-def _child_argv(root, label, path, pattern, verbosity: int, report_path) -> list[str]:
+def _child_argv(root, label, path, pattern, verbosity: int, report_path, workers=None) -> list[str]:
     """拼出「跑一处并留下结论文件」的子进程命令行。"""
-    return [
+    argv = [
         sys.executable,
         str(Path(__file__).resolve()),
         CHILD_FLAG,
@@ -252,6 +549,9 @@ def _child_argv(root, label, path, pattern, verbosity: int, report_path) -> list
         "--verbosity", str(verbosity),
         "--report", str(report_path),
     ]
+    if workers is not None:
+        argv.extend(["--workers", str(workers)])
+    return argv
 
 
 def _child_main(argv: list[str]) -> int:
@@ -265,19 +565,23 @@ def _child_main(argv: list[str]) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, OSError):
         pass
-    info = run_one_suite(
+    info = run_one_suite_parallel_files(
         opts["--label"],
         Path(opts["--path"]),
         opts["--pattern"],
+        root=root,
         verbosity=int(opts["--verbosity"]),
         stream=sys.stdout,
+        workers=opts.get("--workers"),
     )
     Path(opts["--report"]).write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
     return 0 if info["ok"] else 1
 
 
-def run_suites_parallel(root: Path, suites, verbosity: int = 1, stream=None) -> int:
-    """每处用例各起一个子进程同时跑，输出按块归属；返回 0 表示全通过。
+def run_suites_parallel(root: Path, suites, verbosity: int = 1, stream=None, workers=None) -> int:
+    """每处用例各起一个子进程同时跑，每处内部再按测试文件并行；输出按块归属。
+
+    返回 0 表示全通过。每处内部 worker 数默认固定 4（resolve_workers）。
 
     为什么不直接把子进程的 stdout 接过来：Windows 下两个进程往同一条管道写，
     缓冲与编码一交叉，两处的行就会你一句我一句——而「不交错」正是这张单要的。
@@ -287,8 +591,11 @@ def run_suites_parallel(root: Path, suites, verbosity: int = 1, stream=None) -> 
     """
     stream = stream if stream is not None else sys.stdout
     root = Path(root)
+    worker_count = resolve_workers(workers)
     print(
-        f"\n并行模式：{len(suites)} 处用例各起一个子进程同时跑（--serial 可退回串行）",
+        f"\n并行模式：{len(suites)} 处用例各起一个子进程同时跑；"
+        f"每处内部按测试文件并行（{worker_count} worker，--workers 或 {WORKERS_ENV} 可调，"
+        f"--serial 可退回串行）",
         file=stream,
         flush=True,
     )
@@ -305,7 +612,7 @@ def run_suites_parallel(root: Path, suites, verbosity: int = 1, stream=None) -> 
             report_path = tmp / f"{index}.report.json"
             handle = open(out_path, "wb")
             proc = subprocess.Popen(
-                _child_argv(root, label, path, pattern, verbosity, report_path),
+                _child_argv(root, label, path, pattern, verbosity, report_path, workers=worker_count),
                 stdout=handle,
                 stderr=subprocess.STDOUT,
                 cwd=str(root),
@@ -344,13 +651,37 @@ def run_suites_parallel(root: Path, suites, verbosity: int = 1, stream=None) -> 
     return summarize(rows, stream, preflight_failed=preflight_failed)
 
 
+def _parse_workers_arg(argv: list[str]):
+    """从命令行取 --workers N 或 --workers=N；没给返回 None。"""
+    value = None
+    index = 0
+    while index < len(argv):
+        item = argv[index]
+        if item == "--workers":
+            if index + 1 >= len(argv):
+                raise ValueError("--workers 需要一个正整数（默认 4）。")
+            if value is not None:
+                raise ValueError("--workers 重复给了两次，只留一个。")
+            value = argv[index + 1]
+            index += 2
+            continue
+        if item.startswith("--workers="):
+            if value is not None:
+                raise ValueError("--workers 重复给了两次，只留一个。")
+            value = item.split("=", 1)[1]
+        index += 1
+    return value
+
+
 def main(argv: list[str], root=None, suites=None, stream=None) -> int:
-    """默认两处并行；--serial 退回同进程串行（排查单处问题时用）。
+    """默认两处并行、每处内部按文件并行；--serial 退回同进程串行。
 
     root / suites / stream 可注入，测试能拿临时目录跑真实流程。
     """
     if CHILD_FLAG in argv:
         return _child_main(argv)
+    if FILE_CHILD_FLAG in argv:
+        return _file_child_main(argv)
     root = ROOT if root is None else Path(root)
     suites = SUITES if suites is None else suites
     if stream is None:
@@ -364,7 +695,12 @@ def main(argv: list[str], root=None, suites=None, stream=None) -> int:
     verbosity = 2 if ("-v" in argv or "--verbose" in argv) else 1
     if "--serial" in argv:
         return run_suites(root, suites, verbosity=verbosity, stream=stream)
-    return run_suites_parallel(root, suites, verbosity=verbosity, stream=stream)
+    try:
+        workers = resolve_workers(_parse_workers_arg(argv))
+    except ValueError as exc:
+        print(f"失败：{exc}", file=stream, flush=True)
+        return 1
+    return run_suites_parallel(root, suites, verbosity=verbosity, stream=stream, workers=workers)
 
 
 if __name__ == "__main__":

@@ -149,12 +149,21 @@ def template_text(text: str, workspace: str) -> str:
     return text.replace("{{WORKSPACE}}", workspace.replace("\\", "/"))
 
 
+# 运行时目录不进安装产物：源树里的 `.data/`（本地库与并行测试的临时克隆）、
+# `.worktrees/` 与 `.git/` 都不是工作区要分发的内容；不跳过它们，安装时既会把
+# 本机数据带进用户工作区，也会和同时运行的测试抢文件（`kit/.data/lf-check` 被删
+# 后 `shutil.copy2` 报 FileNotFoundError）。
+RUNTIME_SKIP_PARTS = frozenset({".data", ".worktrees", ".git"})
+
+
 def copy_tree(src: Path, dst: Path, workspace: str, dry: bool) -> int:
     count = 0
     for path in sorted(src.rglob("*")):
         if path.is_dir():
             continue
         rel = path.relative_to(src)
+        if any(part in RUNTIME_SKIP_PARTS for part in rel.parts):
+            continue
         if "__pycache__" in rel.parts or path.suffix == ".pyc":
             continue
         target = dst / rel

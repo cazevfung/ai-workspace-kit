@@ -44,10 +44,18 @@ kind 记 `ticket_side`，因为那时它已经退回成一条普通会话了。
 **跳过也要打出来。** 末行固定写出「关单历史 N 条」「超窗口 M 条」，即使全部被
 跳过、一条都不报也一样。静默丢弃会让闸门看起来永远绿或永远红，两种都不能用。
 
+**定时任务自己开的会话另起一档。** 巡检每 10 分钟新开一个会话、每个都留一句问话，
+于是「谁在等我一句话」这个名字下的名单基本是自己的巡检：2026-11-25 实测 22 条
+WAIT 里 21 条是定时会话，真正在等人的那条要人从噪音里挑。判据是库里的
+`sessions.source`（值 `'scheduler'`），**不是标题前缀**——标题可以改，source 不能。
+定时会话仍要可见（它们卡住也是问题），所以它们单独列在 `SCHEDULED` 段、单独计数，
+只是不计入 `summary["wait"]`、不进退出码。`--json` 里是两个数组（`waiting` /
+`scheduled`），两个长度相加等于 `summary["total_wait"]`。
+
 只读：会话库照 `tools/session_roster.py` 的写法用 `mode=ro` 加 `PRAGMA query_only=ON`
 打开，一行都不写；工单库同样只读。缺库是错误（`DB_NOT_FOUND`），不是「没有悬空」。
 
-    python tools/idle_watch.py                       # 人读：只列 WAIT 行 + 末行合计
+    python tools/idle_watch.py                       # 人读：WAIT 段 + SCHEDULED 段 + 末行合计
     python tools/idle_watch.py --json                # 结构化结果
     python tools/idle_watch.py --wait-minutes 60     # 换阈值
     python tools/idle_watch.py --since-hours 72      # 换历史窗口（默认 24）
@@ -57,6 +65,7 @@ kind 记 `ticket_side`，因为那时它已经退回成一条普通会话了。
 
 退出码：0 = 没有 WAIT；1 = 有 WAIT；2 = 参数或库有问题（原因写 stderr，
 缺库打印 `DB_NOT_FOUND`）。缺席与「没有悬空」必须分开，否则这个工具白做。
+定时会话那一档只算「看得见的噪音」，不参与退出码：只剩它们时退出码是 0。
 """
 from __future__ import annotations
 
@@ -96,7 +105,12 @@ ASSISTANT_SIDE_ROLES = ("assistant", "ask_user")
 # 尝试还活着 = 这张单的沉默归工单流程管，不在这里报。
 ACTIVE_ATTEMPT_STATES = ("dispatching", "running", "submitted", "blocked")
 
+# 会话是谁开的：库里 `sessions.source` 取这个值的就是定时任务自己开的会话。
+# 判据只认这一列，不认标题前缀（`[Schedule] ...` 只是现场观察，标题改得动）。
+SCHEDULER_SOURCE = "scheduler"
+
 WAIT = "WAIT"
+SCHEDULED = "SCHEDULED"
 STALLED = "STALLED"
 OWNER_SPOKE_NO_REPLY = "OWNER_SPOKE_NO_REPLY"
 MAIN_TASK = "main_task"
@@ -168,6 +182,17 @@ def is_question(text: str) -> bool:
     if stripped.endswith(QUESTION_MARKS):
         return True
     return any(marker in stripped for marker in QUESTION_MARKERS)
+
+
+def is_scheduled_source(value) -> bool:
+    """这条会话是不是定时任务自己开的：判据是 `sessions.source`，不是标题前缀。
+
+    本机实测 `source` 的取值：`desktop` / `scheduler` / `bot` / `feishu` /
+    `learn` / `side-chat`。只有 `scheduler` 是定时任务开的；拿
+    `title.startswith("[Schedule]")` 判会随标题一起飘，标题能改，这一列不能。
+    大小写与两侧空白归一，其余一律当非定时。
+    """
+    return str(value or "").strip().casefold() == SCHEDULER_SOURCE
 
 
 def meta_kind(agent_meta) -> str:
@@ -363,10 +388,19 @@ def normalize_workdir(value) -> str:
 
 
 def scanned_sessions(conn: sqlite3.Connection, workdirs) -> list[sqlite3.Row]:
+    """扫一遍会话表，返回要看的行（含 `source`：定时那一档按它判）。
+
+    `source` 取不到（老库、只造了几列的夹具）就补一个 `NULL AS source`：那一列
+    不存在时不能把整个扫描当成 SCHEMA_MISMATCH，否则工具在旧库上直接用不了。
+    取不到时全部按非定时处理——宁可多报一次，也不要默默把一条真悬空当噪音。
+    """
     wanted = {normalize_workdir(item) for item in workdirs}
     try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+        source_column = "source" if "source" in columns else "NULL AS source"
         rows = conn.execute(
-            "SELECT id, title, working_dir, status, hidden_at"
+            "SELECT id, title, working_dir, status, hidden_at,"
+            f" {source_column}"
             " FROM sessions"
             " WHERE hidden_at IS NULL AND (status IS NULL OR status != 'archived')"
         ).fetchall()
@@ -436,14 +470,21 @@ def scan(sessions_conn: sqlite3.Connection, ticket_conn: sqlite3.Connection,
          include_history: bool = False) -> dict:
     """扫一遍，返回结构化结果（人读输出与 --json 都从这里出）。
 
-    `summary["wait"]` 只数**进了退出码**的条目。历史条目（关单历史、超窗口）
-    无论 `include_history` 打不打出来，都只进 `summary["historical"]` 与两个
-    `skipped_*` 计数，不进 `wait`——否则 `--include-history` 会让闸门重新变红。
+    `summary["wait"]` 只数**进了退出码**的条目，且只数非定时会话。历史条目
+    （关单历史、超窗口）无论 `include_history` 打不打出来，都只进
+    `summary["historical"]` 与两个 `skipped_*` 计数，不进 `wait`——否则
+    `--include-history` 会让闸门重新变红。
+
+    定时任务开的会话（`sessions.source == 'scheduler'`）另进 `scheduled` 数组与
+    `summary["scheduled"]`，**不进** `wait`、不进退出码。它们不套历史两档：定时
+    会话本身就是噪音，套上超窗口会让计数与屏幕上看到的行对不上。两个数组的长度
+    相加就是 `summary["total_wait"]`（这次扫出的 WAIT 总数）。
     """
     at_ms = now_ms() if at_ms is None else int(at_ms)
     bound = bound_sessions(ticket_conn)
     window_minutes = max(0.0, float(since_hours)) * 60.0
     records = []
+    scheduled_records = []
     skipped_active = 0
     skipped_closed = 0
     skipped_stale = 0
@@ -462,23 +503,33 @@ def scan(sessions_conn: sqlite3.Connection, ticket_conn: sqlite3.Connection,
         verdict = judge(tail, at_ms, wait_minutes, stalled_minutes)
         if verdict is None:
             continue
+        scheduled = is_scheduled_source(row["source"])
         history_kind = None
-        if mark.get("closed"):
-            history_kind = HISTORY_CLOSED  # 单已关：这条沉默不再需要人回
-            skipped_closed += 1
-        elif verdict["waiting_minutes"] > window_minutes:
-            history_kind = HISTORY_STALE  # 等太久了：先当成账，不再当成待办
-            skipped_stale += 1
+        if not scheduled:
+            if mark.get("closed"):
+                history_kind = HISTORY_CLOSED  # 单已关：这条沉默不再需要人回
+                skipped_closed += 1
+            elif verdict["waiting_minutes"] > window_minutes:
+                history_kind = HISTORY_STALE  # 等太久了：先当成账，不再当成待办
+                skipped_stale += 1
         verdict["historical"] = history_kind is not None
         verdict["history_kind"] = history_kind
+        verdict["scheduled"] = scheduled
         verdict["session_id"] = session_id
         verdict["title"] = row["title"] or ""
         verdict["kind"] = TICKET_SIDE if session_id in bound else MAIN_TASK
+        if scheduled:
+            # 定时会话仍要可见（它们卡住了也是问题），只是另起一档、单独计数。
+            scheduled_records.append(verdict)
+            continue
         if verdict["historical"] and not include_history:
             continue
         records.append(verdict)
 
     records.sort(key=lambda item: (-item["waiting_minutes"], item["session_id"]))
+    scheduled_records.sort(
+        key=lambda item: (-item["waiting_minutes"], item["session_id"])
+    )
     waiting = [item for item in records]
     actionable = [item for item in records if not item["historical"]]
     return {
@@ -492,6 +543,7 @@ def scan(sessions_conn: sqlite3.Connection, ticket_conn: sqlite3.Connection,
         "include_history": include_history,
         "scanned": scanned,
         "waiting": waiting,
+        "scheduled": scheduled_records,
         "summary": {
             "wait": len(actionable),
             "wait_minutes": sum(1 for item in actionable if item["waiting_minutes"] >= wait_minutes),
@@ -502,6 +554,8 @@ def scan(sessions_conn: sqlite3.Connection, ticket_conn: sqlite3.Connection,
             "skipped_closed_ticket": skipped_closed,
             "skipped_stale": skipped_stale,
             "historical": len(records) - len(actionable),
+            "scheduled": len(scheduled_records),
+            "total_wait": len(records) + len(scheduled_records),
         },
     }
 
@@ -512,10 +566,13 @@ def scan(sessions_conn: sqlite3.Connection, ticket_conn: sqlite3.Connection,
 def human_line(item: dict) -> str:
     """`WAIT 195min main_task <36 位 id> <标题> [STALLED] [OWNER_SPOKE_NO_REPLY]`。
 
-    历史条目换成 `HISTORICAL closed_ticket 6000min ...`，一眼能看出它不进退出码。
-    会话标识原样整段打印：截断或拼接的 id 拿去搜是搜不到的。
+    历史条目换成 `HISTORICAL closed_ticket 6000min ...`，定时会话换成
+    `SCHEDULED 195min ...`，两者一眼能看出它不进退出码。会话标识原样整段打印：
+    截断或拼接的 id 拿去搜是搜不到的。
     """
-    if item.get("historical"):
+    if item.get("scheduled"):
+        head = SCHEDULED  # 定时任务自己开的会话：单列一档，不进 WAIT 名单
+    elif item.get("historical"):
         head = f"{HISTORICAL} {item.get('history_kind') or HISTORY_STALE}"
     elif item["stalled"]:
         head = f"{WAIT} {STALLED}"
@@ -552,8 +609,30 @@ def summary_line(result: dict) -> str:
     return line
 
 
+def scheduled_line(result: dict) -> str:
+    """定时会话那一档的计数行：单列在 SCHEDULED 段，不进 WAIT、不进退出码。
+
+    永远打印，包括 0 条：这一行本身就是「我确实看过定时这一档」的取证。
+    """
+    count = result["summary"]["scheduled"]
+    return (
+        f"定时巡检会话：跳过 {count} 条"
+        f"（source='{SCHEDULER_SOURCE}'，已单列在 {SCHEDULED} 段，"
+        "不计入 WAIT、不进退出码）"
+    )
+
+
 def render_human(result: dict) -> str:
+    """WAIT 段 → SCHEDULED 段（单独一段）→ 定时计数行 → 合计（永远最后一行）。
+
+    合计必须留在末行：别人按末行判「WAIT 几条」，往上插行不插在它后面就行。
+    """
     lines = [human_line(item) for item in result["waiting"]]
+    scheduled = result.get("scheduled") or []
+    if scheduled:
+        lines.append("")  # 定时那一档单独一段，与 WAIT 名单分开读
+        lines.extend(human_line(item) for item in scheduled)
+    lines.append(scheduled_line(result))
     lines.append(summary_line(result))
     return "\n".join(lines)
 

@@ -11,6 +11,7 @@
 3. 不确定某件事属于哪个项目时，跑 `python -m task_center.probe --roots <目录> --db <库> --explain`。它只给候选，不给你答案。
 4. 功能类工作先留会话做深：新功能、PRD、方法论这类价值在「想清楚」的活，默认在当前会话讨论产出方案文档，不开工单；拆得动、判得了的活才进工单管道（分类判据见 skill-routing N03）。
 5. 任何会话开始、以及做到任何一个需要判断的节点时，先读 `.agents/skills/skill-routing/SKILL.md`：它把 31 个判断节点各归到一个 skill 或一条确定性动作（数量以 `check_routing.py` 的 `NODE_COUNT` 为准）；归口缺失或引用了不存在的 skill，会在 `.agents/skills/skill-routing/scripts/check_routing.py` 那里当场失败。
+6. 调 `cindy_helper` 的 `send_to_session` / `list_sessions` / `list_projects` / `get_current_session_id` 等内层工具前，先看 `docs/cindy-host-tools.md`：工单库 `task_center list_projects` 与 Cindy 宿主 `list_projects` 是两套列表，`send_to_session` 的 `project_path` 用宿主那份，`list_workdirs` 只是会话历史统计；首次直调 `cindy_mcp_call_tool` 前先用 `cindy_mcp_list_tools({server, tool})` 精确披露 schema。
 
 ## 做规划之前
 
@@ -41,6 +42,14 @@
 2. **一次性独立上下文子任务**：只有宿主确实没有「新建项目会话」的能力时才用，并且在 `submit_result` 的 `evidence` 里写明「载体是一次性子任务，无法追问」——让人知道后面没有可追问的对象。
 3. **两者都没有**：停下来告诉人。不许协调会话自己动手写成果、再自己提交。
 
+**执行会话开工第一步（主路径）：** 先用 `cindy_helper` 的 `call_tool` 调 `get_current_session_id` 自取自己的 session id（原样用，不许拼、不缩写、不从路径猜），再用下面这一条命令完成只读核对、幂等 `bind_session`、建或复用 `.worktrees/<单号>` 与 `ticket/<单号>` 分支，并打印 criteria、`prd_refs` 条目原文与回执命令：
+
+```bash
+python {{WORKSPACE}}/tools/start_ticket.py --ticket <单号> --session-id <自取 id>
+```
+
+不要再逐条手调 `get_ticket` / `bind_session` / `git worktree add`。失败时非零退出且不改工单状态，输出会写清做到哪一步，先看它写到哪一步再处理。开工后提交前仍要按下面的要求用 `list_sessions` 反查 session id；回执的 `target_session_id` 不能省。
+
 自己的会话标识**必须向宿主取**，两边来源不同，不能互相猜：
 
 - **协调会话**：用自己当前任务信息里的 session id（宿主会话信息，或工作区回执里的 session id）。
@@ -68,7 +77,7 @@
    - **正文只写指针。** 判一个字符串能不能进消息正文，只看它会不会在几小时内失效：`attempt_id`、commit sha、分支 head、`revision` 号、行号，以及已被 supersede 的旧编号，这些只能留在库里；正文改成指向说法，例如「以 `get_ticket` 的当前 attempt 为准」。**判据：正文里搜不到这六类会过期的字符串，指令在目标会话重新读一次 `get_ticket` 之后仍然成立。**
    - **发后核队列。** 发完要用 `list_session_queue(session_id)` 看自己那条还在不在 `queue` 里；**目标已经过了一轮而它还在 = 「该插没插」**，立刻 `steer_session_queued_message({session_id, queued_message_id})`，回执要 `delivery=steered`。仍是 `delivery=queued` 说明这一轮已收尾、插不进去了，不要再反复 steer。要改当前这一轮，也可以用 `steer_session({session_id, message})` 直接注入。**无人值守时这条换成可满足的写法**：那时没有另一条活会话可以核队列、可以插话，`delivery=steered` 与「`wake_kind` 必须是 `queued` / `already-active`」都做不到，要求的是「`notices` 里有一行写清去向」——回执发不出去就 `report_notice_failure` 落 `failed` 并写清目标已归档（宿主原话照抄），推进交给下一轮 `next_action`；派单侧则在 `claim` 之后先把 owner 接到一条活着的常驻会话（`python tools/handover_owner.py --ticket <单号> --to <会话 id> --reason <一句>`），别让回执天生就没有收件人。
    - **同类消息合并成一条。** 只有三条同时成立才合并：同一事项（同一张工单或同一个待办，不是同一个项目）、该条尚未开始投递（`consuming=false`）、这条是你自己用 `send_to_session` 投递的。合并是覆盖式改写——用 `update_session_queued_message({session_id, queued_message_id, message})` 把整段正文换成最新那一版，不是把新话拼在旧话后面。**判据：合并后目标队列里没有第二份关于同一事项的排队消息，且被改写的那条正文里不含旧版本残留。** 三条缺一条就不合并，宁可另发一条，或者等它消费完再发。
-   - **dispatch 完就结束本轮，禁止轮内 sleep 等下游。** 派完就交回这一轮，**唯一续跑点是回执到达时起的新一轮**：回执到了，新的一轮自然醒来处理它；回执没到，这一轮就该结束，而不是在本轮里 `sleep` 一阵再查一次库，把一条活轮押在「回执一定会到」上——睡的时候不能纠错、不能响应队列里的消息，睡过头就是盲等（实测一条会话日志里 31 次 `sleep`，`sleep 1700` 四次、`sleep 1800` 三次、`sleep 1500` 三次，动作都是「睡完再查一次库」）。而且回执本来就不保证送达：`review_result` / `done` / 合并都只落库不外发，唯一的外发是评审会话自己发的一条回执，那是礼貌不是保证；`send_to_session` 又是入队语义，还可能被宿主当成新任务误建。所以**回执没到时由 `python tools/wait_audit.py` 报出**，不靠轮内 sleep 或轮内轮询发现：它只读两个库，列出五类——等在验收超过 4 小时且没有 review 行、待在验收且提交超过 20 分钟而 `notices` 一行都没有（S3 的分钟级前哨：20 = 巡检 10 分钟 × 2，两轮没人接才报）、`done` 但 `notices` 为空、`done` 但 `merges` 无行、`running` 但执行会话 10 分钟没有活动（阈值出处 `PRD-010` §4.3 S3a / S3 / S4），有命中退出 1，库有问题退出 2。**轮内 sleep 与轮内轮询本身**则由 `python tools/sleep_audit.py` 报：它扫 `%APPDATA%/Cindy/pi-agent-home/sessions/*.jsonl` 里每一条 shell 命令，把 ≥30 秒的 `sleep` 连同同一命令的后半段按时间倒序列出，有命中退出 1、目录不存在退出 2。两者分工是死的：**回执没到由 `wait_audit` 报，睡眠与轮询由 `sleep_audit` 报；`sleep_audit` 检出什么就是违规**，不是提示，也不是「尽量别睡」。**判据：这一轮里搜不到「sleep 一段时间再查库」这种写法；「下游还没回」这个结论来自一次 `wait_audit` 或下一轮到达的回执，不来自本轮内的等待。**
+   - **dispatch 完就结束本轮，禁止轮内 sleep 等下游。** 派完就交回这一轮，**唯一续跑点是回执到达时起的新一轮**：回执到了，新的一轮自然醒来处理它；回执没到，这一轮就该结束，而不是在本轮里 `sleep` 一阵再查一次库，把一条活轮押在「回执一定会到」上——睡的时候不能纠错、不能响应队列里的消息，睡过头就是盲等（实测一条会话日志里 31 次 `sleep`，`sleep 1700` 四次、`sleep 1800` 三次、`sleep 1500` 三次，动作都是「睡完再查一次库」）。而且回执本来就不保证送达：`review_result` / `done` / 合并都只落库不外发，唯一的外发是评审会话自己发的一条回执，那是礼貌不是保证；`send_to_session` 又是入队语义，还可能被宿主当成新任务误建。所以**回执没到时由 `python tools/wait_audit.py` 报出**，不靠轮内 sleep 或轮内轮询发现：它只读两个库，列出六类——等在验收超过 4 小时且没有 review 行、待在验收且提交超过 20 分钟而 `notices` 一行都没有（S3 的分钟级前哨：20 = 巡检 10 分钟 × 2，两轮没人接才报）、`done` 但 `notices` 为空、`done` 但 `merges` 无行、`running` 但执行会话 10 分钟没有活动、`running` 且那一轮 turn 已经挂着超过 6 小时（同一张单「在跑」的两种停法分开计数：「刚静下来 10 分钟」与「turn 挂了 6 小时」，后者在会话库里长得跟正在跑一模一样，进程没了或长命令卡死都可能是它）。前三个阈值出处 `PRD-010` §4.3 S3a / S3 / S4；6 小时那一档不是面板信号，它的上限由 AW-172 的判据定，计时看 `active_turn_started_at`（turn 在跑时 `last_activity_at` 不更新）。有命中退出 1，库有问题退出 2。**轮内 sleep 与轮内轮询本身**则由 `python tools/sleep_audit.py` 报：它扫 `%APPDATA%/Cindy/pi-agent-home/sessions/*.jsonl` 里每一条 shell 命令，把 ≥30 秒的 `sleep` 连同同一命令的后半段按时间倒序列出，有命中退出 1、目录不存在退出 2。两者分工是死的：**回执没到由 `wait_audit` 报，睡眠与轮询由 `sleep_audit` 报；`sleep_audit` 检出什么就是违规**，不是提示，也不是「尽量别睡」。**判据：这一轮里搜不到「sleep 一段时间再查库」这种写法；「下游还没回」这个结论来自一次 `wait_audit` 或下一轮到达的回执，不来自本轮内的等待。**
 3. **工作区流程内的决策不准用同步提问卡片。** 卡片占住本轮，别的会话连排队都进不去（队列没有消费时机），问题也不落库——协调会话和验收会话都看不到这张单在等什么。要人拍板就走 `ask_ticket` 落库 + 结束本轮，靠新消息唤起（见 `PRD-005` §4.1 / §4.5）。
 
 三档的选择判据（按「影响哪一轮产出」问）在 `PRD/PRD-005-决策通道.md` §8。
@@ -93,7 +102,7 @@
 
 **b）回执只发一条；送达由协调会话查一次 `list_sessions` 判定，不看投递回执里的 `wake_kind`。** 执行会话交回成果时只发一条正文——工单号 + 状态 + 提交 sha 或 review_id，正文里不写 `wake_kind`，也不为它另发一条消息。理由与做法一起换了：那个值只出现在发送回执里，一条消息写不出自己这一条的发送结果，所以这条消息本就不承担报送原值的职责；以前那条只写原值的第二条，每发一次就要多唤醒一次、多读一遍上下文，收益不抵成本。协调会话收到回执后照旧 `record_notice` 落库，`wake_kind` 填 `unknown`（只校验形状、不按白名单收，所以它合规矩也能入库），并在 `record_notice` 的 `detail` 里写明「本次 `wake_kind` 未取到，`unknown` 是占位」——这一列留不下「这是推定」的标记，不写进 `detail` 就再也分不出库里的值与宿主原话。
 
-**送达怎么判：查会话列表，不查投递回执。** 协调会话收到回执后跑 `cindy_helper` 的 `list_sessions`（按 `workdir`），确认没有多出标题就是这份回执正文的新任务——**没有多出新任务即算送达**。只看有操作后果的那一类：`queued` / `resumed` / `already-active` 都只表示消息进了原会话、没有副作用；唯一有后果的是宿主把回执当成新建任务，而这件事在会话列表里看得见。2026-11-18 实测同一会话、同样入参与 `target_session_id` 连投三条消息，`wake_kind` 依次是 `already-active`、`created`、`queued`——三值同框，所以「上一条投中了」推不出「这一条也投中了」，能推的只有当场查一遍列表。查见多出的那条就停掉它（`stop_session_turn`，必要时 `archive_sessions`），再带 `target_session_id` 重发。派发时别忘了带 `target_session_id`：不传时 `send_to_session` 的语义是「新建任务并立刻跑一轮」，不是「投递到某个会话」（工具 schema 对它的原话是「要发给已有任务时必传……省略 → create」，见 `docs/protocol.md` 的「派发的载体」一节）。**收件人只有一个定义：`tickets.owner_session_id`（现在负责收尾的那条会话）**，`attempts.coordinator_session_id` 只作 origin 审计；`python tools/receipt_payload.py` 与 `python tools/notice_payload.py` 打印的 `target_session_id` 都是它。无人值守时这条链上没有活着的收件人可核，「送达」就改判「`notices` 有一行写清去向（`sent` 一条，或 `failed` 带原因）」，不要求 `wake_kind` / `delivery` 落在某个值上。口径以 `docs/protocol.md` 的「回信落库：一张单最多一条 `sent`，没过回执的单合不进去」一节为准。
+**送达怎么判：查会话列表，不查投递回执。** 协调会话收到回执后跑 `cindy_helper` 的 `list_sessions`（按 `workdir`），确认没有多出标题就是这份回执正文的新任务——**没有多出新任务即算送达**。只看有操作后果的那一类：`queued` / `resumed` / `already-active` 都只表示消息进了原会话、没有副作用；唯一有后果的是宿主把回执当成新建任务，而这件事在会话列表里看得见。2026-11-18 实测同一会话、同样入参与 `target_session_id` 连投三条消息，`wake_kind` 依次是 `already-active`、`created`、`queued`——三值同框，所以「上一条投中了」推不出「这一条也投中了」，能推的只有当场查一遍列表。查见多出的那条就停掉它（`stop_session_turn`，必要时 `archive_sessions`），再带 `target_session_id` 重发。派发时别忘了带 `target_session_id`：不传时 `send_to_session` 的语义是「新建任务并立刻跑一轮」，不是「投递到某个会话」（工具 schema 对它的原话是「要发给已有任务时必传……省略 → create」，见 `docs/protocol.md` 的「派发的载体」一节）。**收件人只有一个定义：`tickets.owner_session_id`（现在负责收尾的那条会话）**，`attempts.coordinator_session_id` 只作 origin 审计；`python {{WORKSPACE}}/tools/receipt_payload.py` 与 `python {{WORKSPACE}}/tools/notice_payload.py` 打印的 `target_session_id` 都是它。无人值守时这条链上没有活着的收件人可核，「送达」就改判「`notices` 有一行写清去向（`sent` 一条，或 `failed` 带原因）」，不要求 `wake_kind` / `delivery` 落在某个值上。口径以 `docs/protocol.md` 的「回信落库：一张单最多一条 `sent`，没过回执的单合不进去」一节为准。
 
 **终态只落库不唤醒。** `done` / `rework` 只落库不唤醒：提交、验收、`record_notice` 都记进库，不为通知再发消息，否则每张单都要多一次唤醒、多一遍上下文重读；唤醒只留给三种情况——`created` 误建了任务、工单 `blocked` 在等人一句话、`ask_ticket` 已经落了问题。判据按「这件事要不要让别的会话现在改变动作」问，不按「有没有新状态」问。
 
@@ -189,7 +198,8 @@ python tools/auto_merge.py --ticket AW-xxx --record-only  # 只用于「合并�
 
 ```bash
 # 在仓库根 {{WORKSPACE}} 直接跑（不需要先 cd 进子目录）
-git worktree add .worktrees/AW-0xx -b ticket/AW-0xx master   # 开工：一单一树
+python {{WORKSPACE}}/tools/start_ticket.py --ticket <单号> --session-id <自取 id>   # 开工主路径：一条命令完成核对、幂等绑定、建/复用工作树并打印 criteria/prd_refs/回执命令
+git worktree add .worktrees/AW-0xx -b ticket/AW-0xx master   # 手工等价做法：一单一树
 python tools/run_tests.py                       # 全部测试：tests/ 与 tools/test_*.py 两处一起跑，各处的用例数都打印
 python tools/run_tests.py -v                    # 同上，逐条打印用例名
 python -m task_center --db {{WORKSPACE}}/.data/task-center.sqlite3 list_projects

@@ -13,10 +13,12 @@ AW-021 又把自检的两种误报也钉住，它们同样会让闸门误拦：�
 不依赖仓库当前的测试数量，也不会因为改仓库文件而变红。
 """
 import io
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -305,6 +307,210 @@ class ParallelRunTest(unittest.TestCase):
         code = run_tests.main(["--serial"], root=self.root, suites=self.suites(), stream=stream)
         self.assertEqual(0, code, stream.getvalue())
         self.assertIn("全部通过", stream.getvalue())
+        self.assertNotIn("并行模式", stream.getvalue())
+
+
+FILE_A = '''import time, unittest
+
+class AlphaFile(unittest.TestCase):
+    def test_alpha_slow(self):
+        print("A-START", flush=True)
+        time.sleep(0.20)
+        print("A-END", flush=True)
+        self.assertTrue(True)
+'''
+
+FILE_B = '''import time, unittest
+
+class BetaFile(unittest.TestCase):
+    def test_beta_fast(self):
+        print("B-START", flush=True)
+        time.sleep(0.05)
+        print("B-END", flush=True)
+        self.assertTrue(True)
+'''
+
+FILE_RED = '''import unittest
+
+class BrokenFile(unittest.TestCase):
+    def test_file_failure_not_swallowed(self):
+        self.fail("这个文件红了，不能吞成通过")
+'''
+
+FILE_TMP = '''import pathlib, tempfile, time, unittest
+
+class ScratchFile(unittest.TestCase):
+    def test_private_temp_dir(self):
+        scratch = pathlib.Path(tempfile.gettempdir())
+        me = pathlib.Path(__file__).name
+        (scratch / "shared.txt").write_text(me, encoding="utf-8")
+        time.sleep(0.25)
+        self.assertEqual(me, (scratch / "shared.txt").read_text(encoding="utf-8"))
+        print("SCRATCH=" + str(scratch), flush=True)
+'''
+
+PACKAGE_TESTS = '''import unittest
+
+class Packaged(unittest.TestCase):
+    def test_packaged(self):
+        self.assertTrue(True)
+'''
+
+
+class FileParallelTest(unittest.TestCase):
+    """R3：每处 suite 内部再按测试文件并行，结果语义与串行完全一致。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def write(self, relpath, text=PASSING):
+        path = self.root / relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def suites(self):
+        return (
+            ("tests/", self.root / "tests", "test_*.py"),
+            ("tools/", self.root / "tools", "test_*.py"),
+        )
+
+    def run_parallel(self, verbosity=1, workers=None):
+        stream = io.StringIO()
+        kwargs = {"verbosity": verbosity, "stream": stream}
+        if workers is not None:
+            kwargs["workers"] = workers
+        code = run_tests.run_suites_parallel(
+            self.root, self.suites(), **kwargs
+        )
+        return code, stream.getvalue()
+
+    def run_serial(self, verbosity=1):
+        stream = io.StringIO()
+        code = run_tests.run_suites(
+            self.root, self.suites(), verbosity=verbosity, stream=stream
+        )
+        return code, stream.getvalue()
+
+    # C1/C3：并行与串行用例数、合计和退出码一致，包子目录也照样跑到
+    def test_parallel_and_serial_counts_match(self):
+        self.write("tests/test_suite_one.py", GREEN_TESTS)
+        self.write("tests/test_suite_two.py", FILE_A)
+        self.write("tests/pkgparallel/__init__.py", "")
+        self.write("tests/pkgparallel/test_suite_three.py", PACKAGE_TESTS)
+        self.write("tools/test_tool_one.py", GREEN_TOOLS)
+        self.write("tools/test_tool_two.py", FILE_B)
+        p_code, p_out = self.run_parallel()
+        s_code, s_out = self.run_serial()
+        self.assertEqual(0, p_code, p_out)
+        self.assertEqual(0, s_code, s_out)
+        self.assertIn("tests/ 3 OK", p_out)
+        self.assertIn("tools/ 2 OK", p_out)
+        self.assertIn("合计 5 项", p_out)
+        self.assertIn("tests/ 3 OK", s_out)
+        self.assertIn("tools/ 2 OK", s_out)
+        self.assertIn("合计 5 项", s_out)
+        self.assertIn("全部通过", p_out)
+
+    # C3：任一文件失败不能被吞，整体退出 1，且点名失败用例与所在文件
+    def test_file_failure_not_swallowed(self):
+        self.write("tests/test_good.py", GREEN_TESTS)
+        self.write("tests/test_bad.py", FILE_RED)
+        self.write("tools/test_ok.py", GREEN_TOOLS)
+        code, out = self.run_parallel()
+        self.assertEqual(1, code, out)
+        self.assertIn("tests/ 2 FAIL(1)", out)
+        self.assertIn("tools/ 1 OK", out)
+        self.assertIn("红在 tests/：", out)
+        self.assertIn("test_file_failure_not_swallowed", out)
+        self.assertIn("这个文件红了，不能吞成通过", out)
+        self.assertIn("--- test_bad.py ---", out)
+        self.assertIn("有失败", out)
+
+    # C4：同一处内部不同文件输出也按块归属，不交错，且按文件名排序
+    def test_parallel_file_output_blocks_do_not_interleave(self):
+        self.write("tests/test_a.py", FILE_A)
+        self.write("tests/test_b.py", FILE_B)
+        self.write("tools/test_only.py", GREEN_TOOLS)
+        code, out = self.run_parallel(verbosity=2)
+        self.assertEqual(0, code, out)
+        a_start = out.index("A-START")
+        a_end = out.index("A-END")
+        b_start = out.index("B-START")
+        b_end = out.index("B-END")
+        self.assertEqual([a_start, a_end, b_start, b_end],
+                         sorted([a_start, a_end, b_start, b_end]), out)
+        self.assertLess(out.index("--- test_a.py ---"), a_start)
+        self.assertLess(a_end, out.index("--- test_b.py ---"))
+        self.assertLess(out.index("--- test_b.py ---"), b_start)
+
+    # C4：每个测试文件独立进程、独立临时目录，不共用 tempfile 目录互相污染
+    def test_each_test_file_gets_isolated_temp_dir(self):
+        self.write("tests/test_tmp_a.py", FILE_TMP)
+        self.write("tests/test_tmp_b.py", FILE_TMP)
+        self.write("tools/test_only.py", GREEN_TOOLS)
+        code, out = self.run_parallel(verbosity=2)
+        self.assertEqual(0, code, out)
+        scratch = [
+            line.split("SCRATCH=", 1)[1].strip()
+            for line in out.splitlines()
+            if "SCRATCH=" in line
+        ]
+        self.assertEqual(2, len(scratch), out)
+        self.assertEqual(2, len(set(scratch)), "两个测试文件共用了临时目录: " + out)
+
+    # C3：并行下未声明目录与 0 项目仍必红
+    def test_parallel_undeclared_dir_still_fails(self):
+        self.write("tests/test_a.py", GREEN_TESTS)
+        self.write("tools/test_b.py", GREEN_TOOLS)
+        self.write("extra/test_c.py", GREEN_TESTS)
+        code, out = self.run_parallel()
+        self.assertEqual(1, code, out)
+        self.assertIn("extra/", out)
+        self.assertIn("永远不会被跑到", out)
+
+    def test_parallel_zero_items_still_fails(self):
+        self.write("tests/test_a.py", GREEN_TESTS)
+        self.write("tools/helper.py", "VALUE = 1\n")
+        code, out = self.run_parallel()
+        self.assertEqual(1, code, out)
+        self.assertIn("tools/ 发现 0 项用例", out)
+        self.assertIn("0 项", out)
+        self.assertIn("有失败", out)
+
+    # C3：worker 默认固定 4（不做 CPU 自适应），参数与环境变量都可覆盖
+    def test_workers_default_is_fixed_four_and_overridable(self):
+        self.assertEqual(4, run_tests.WORKERS_DEFAULT)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(run_tests.WORKERS_ENV, None)
+            self.assertEqual(4, run_tests.resolve_workers(None))
+        with mock.patch.dict(os.environ, {run_tests.WORKERS_ENV: "2"}):
+            self.assertEqual(2, run_tests.resolve_workers(None))
+            self.assertEqual(3, run_tests.resolve_workers(3))
+        with mock.patch.dict(os.environ, {run_tests.WORKERS_ENV: "0"}):
+            with self.assertRaises(ValueError):
+                run_tests.resolve_workers(None)
+        self.write("tests/test_a.py", GREEN_TESTS)
+        self.write("tools/test_b.py", GREEN_TOOLS)
+        code, out = self.run_parallel(workers=1)
+        self.assertEqual(0, code, out)
+        self.assertIn("全部通过", out)
+
+    # C5：--workers 参数从 main 传到每处内部；--serial 仍退回串行路径
+    def test_main_passes_workers_and_keeps_serial_path(self):
+        self.write("tests/test_workers_only_a.py", GREEN_TESTS)
+        self.write("tools/test_workers_only_b.py", GREEN_TOOLS)
+        stream = io.StringIO()
+        code = run_tests.main(["--workers", "2"], root=self.root,
+                              suites=self.suites(), stream=stream)
+        self.assertEqual(0, code, stream.getvalue())
+        self.assertIn("全部通过", stream.getvalue())
+        stream = io.StringIO()
+        code = run_tests.main(["--serial"], root=self.root,
+                              suites=self.suites(), stream=stream)
+        self.assertEqual(0, code, stream.getvalue())
         self.assertNotIn("并行模式", stream.getvalue())
 
 

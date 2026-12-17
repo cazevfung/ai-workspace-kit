@@ -1430,7 +1430,6 @@ class MigrateTest(unittest.TestCase):
         self.assertEqual(SCHEMA_VERSION, receipt["schema_version"])
         self.assertTrue(receipt["migrated"])
         self.assertEqual(SCHEMA_VERSION, user_version(legacy))
-        self.assertEqual(16, user_version(legacy))
         for column in ("source", "verified_by", "verified_at", "note"):
             self.assertIn(column, columns(legacy, "merges"))
         # 行数逐表不变：只加列，不加行、不删行。
@@ -1450,7 +1449,7 @@ class MigrateTest(unittest.TestCase):
         self.assertTrue(again["ok"], again)
         self.assertFalse(again["result"]["migrated"])
         self.assertIn("已是最新", again["result"]["message"])
-        self.assertEqual(16, user_version(legacy))
+        self.assertEqual(SCHEMA_VERSION, user_version(legacy))
 
     def test_v15_header_with_all_backfill_columns_completes_the_migration(self):
         """四列都在、版本号还停在 15：补完版本，不报形状错、不改任何值。
@@ -1471,7 +1470,7 @@ class MigrateTest(unittest.TestCase):
         result = Center(legacy).execute("migrate", {})
         self.assertTrue(result["ok"], result)
         self.assertEqual(15, result["result"]["from_version"])
-        self.assertEqual(16, user_version(legacy))
+        self.assertEqual(SCHEMA_VERSION, user_version(legacy))
         self.assertEqual(before, counts(legacy, V12_TABLES))
         conn = sqlite3.connect(legacy)
         try:

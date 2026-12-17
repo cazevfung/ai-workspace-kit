@@ -10,9 +10,10 @@
 前提必须补上——**回执本身不保证送达**：`review_result` / `done` / 合并都只落库不外发，
 唯一的外发是评审会话自己发的一条回执，那是礼貌不是保证；`send_to_session` 是入队语义，
 还可能被宿主当成新任务误建。所以「回执没到」必须有一个不看会话脸的检出面，这个脚本
-就是那个面：它直接查库，报出五类链条停住的地方。
+就是那个面：它直接查库，报出六类链条停住的地方。
 
-五类（判据与阈值都来自 PRD-010，不在这里发明新数）：
+六类：前五类的判据与阈值来自 PRD-010；第六类（turn 挂着）的 6 小时上限由 AW-172 的判据
+C1 / C4 定，文档里不挂那个查不到的出处，这里也不发明新数。
 
 1. `waiting_review`：工单 `state='awaiting_review'`，最新一条提交在 `reviews` 里没有行，
    且提交到现在的时长超过 4 小时。出处：`PRD/PRD-010-项目进度面板.md` §4.3 S3。
@@ -32,27 +33,35 @@
    注意这一类比 PRD-010 §4.4 的「真待合并」宽：它不查分支，历史直做的单也会命中。
    这里报的是「库里没合并记录」这个事实，分「真待合并 / 历史直做」属于 §4.4 的分类，
    不在只读巡检里做。要那一层分类看面板或 `tools/auto_merge.py --list`。
-   **`archived` 不在五类里，也不需要在这里特判**：扫 `state='done'` 的是上面第 3、4
-   两档（`ticket_rows`），扫 `attempts.state='running'` 的是第 5 档，而归档单既不是 `done` 也不再跑（AW-128）。所以「清账之后
-   这两类归零」靠的是状态真的变了，不是把阈值调松——归档单的 `reviews` / `submissions`
-   仍在库里，想核「它到底验收过没有」查 `get_ticket` 就够。
+   **`archived` 不在六类里，也不需要在这里特判**：扫 `state='done'` 的是上面第 3、4
+   两档（`ticket_rows`），扫 `attempts.state='running'` 的是第 5、6 档，而归档单既不是
+   `done` 也不再跑（AW-128）。所以「清账之后这两类归零」靠的是状态真的变了，不是把阈值
+   调松——归档单的 `reviews` / `submissions` 仍在库里，想核「它到底验收过没有」查
+   `get_ticket` 就够。
 5. `running_idle`：`attempts.state='running'`，但它绑的执行会话已经超过 10 分钟没有活动。
    出处：`PRD/PRD-010-项目进度面板.md` §4.3 S4 的 10 分钟阈值。S4 原文判的是「会话悬着」，
    这里按工单方向用同一个 10 分钟：单还说在跑、执行会话却静了，就是派出去没人管的现场。
    会话正在跑这一轮（`active_turn_started_at` 非空且晚于 `last_turn_ended_at`）不算——
    长命令跑十分钟不等于卡住（§4.2「会话在跑」判据）；`last_activity_at` 为空的不参与判定，
-   与 §4.3 的反例一致。
+   与 §4.3 的反例一致。跑这一轮不等于永远不会停：那种情况归第 6 类，见下。
+6. `running_turn_stuck`：`attempts.state='running'`，绑的执行会话 `turn_is_active`，但这个 turn
+   已经挂了超过 6 小时（`active_turn_started_at` 到现在）。出处：AW-172 的判据 C1 / C4。
+   为什么单开一档、不并进第 5 类：`active_turn_started_at` 在会话库里的样子与「正在跑」
+   一模一样，进程没了或长命令卡死时它照样留着（NC-022 实测：13:45 之后一点活动都没有，
+   巡检却报「running 久无活动 0 条」）。但计时只能用 `active_turn_started_at`，不能用
+   `last_activity_at`——turn 在跑时后者不更新，拿它算就会把正常长构建误报成久无活动。
+   两档必须分开计数：并进第 5 类的话，读的人分不清「刚静下来 10 分钟」与「挂了 6 小时」。
 
 只读：两个库都用 `mode=ro` 加 `PRAGMA query_only=ON` 打开，一行都不写；缺库是错误
 （`DB_NOT_FOUND`），不是「没有问题」。缺席与「没有待办」必须分开，否则这个工具白做。
 
-    python tools/wait_audit.py                          # 人读：命中行 + 末行五类合计
+    python tools/wait_audit.py                          # 人读：命中行 + 末行六类合计
     python tools/wait_audit.py --json                   # 结构化结果
     python tools/wait_audit.py --minutes 30             # 换「久无活动」阈值（默认 10）
     python tools/wait_audit.py --sessions-db <cindy 库> --db <工单库>
 
-退出码：0 = 五类都为空；1 = 有命中（新档也算命中）；2 = 参数或库有问题（原因写 stderr，
-缺库打印 `DB_NOT_FOUND`）。末行固定打印五类各几条，即使全零也一样——静默丢弃会让闸门
+退出码：0 = 六类都为空；1 = 有命中（新档也算命中）；2 = 参数或库有问题（原因写 stderr，
+缺库打印 `DB_NOT_FOUND`）。末行固定打印六类各几条，即使全零也一样——静默丢弃会让闸门
 看起来永远绿或永远红，两种都不能用。
 """
 from __future__ import annotations
@@ -79,13 +88,18 @@ SESSION_IDLE_MINUTES = 10.0
 # 补发的机会，第二次还没动静才点名。阈值只在代码里定义这一次，PRD-010 §4.3 S3a
 # 与 docs/protocol.md 的 `wait_audit` 一段写的是同一个口径与出处。
 AWAITING_REVIEW_NO_NOTICE_MINUTES = 20.0
+# 6 小时：running 尝试绑的会话 turn 挂着多久算「并不是在跑」。出处：AW-172 的判据 C1 / C4，
+# 不是 PRD-010 §4.3 的面板信号（面板仍是四类）——别给这个数挂一个查不到的出处。
+# 计时只能用 `active_turn_started_at`，不能用 `last_activity_at`：turn 在跑时后者不更新。
+TURN_STUCK_HOURS = 6.0
 
-# 五类的名字：人读输出、--json、末行合计都用这五个，不另起别名。
+# 六类的名字：人读输出、--json、末行合计都用这六个，不另起别名。
 WAITING_REVIEW = "waiting_review"
 AWAITING_REVIEW_NO_NOTICE = "awaiting_review_no_notice"
 DONE_NO_NOTICE = "done_no_notice"
 DONE_NOT_MERGED = "done_not_merged"
 RUNNING_IDLE = "running_idle"
+RUNNING_TURN_STUCK = "running_turn_stuck"
 
 KINDS = (
     WAITING_REVIEW,
@@ -93,6 +107,7 @@ KINDS = (
     DONE_NO_NOTICE,
     DONE_NOT_MERGED,
     RUNNING_IDLE,
+    RUNNING_TURN_STUCK,
 )
 
 # 末行合计的中文名：顺序与 KINDS 一致。
@@ -102,6 +117,7 @@ KIND_LABELS = {
     DONE_NO_NOTICE: "done 没回执",
     DONE_NOT_MERGED: "done 没合并",
     RUNNING_IDLE: "running 久无活动",
+    RUNNING_TURN_STUCK: "running turn 挂着",
 }
 
 
@@ -188,13 +204,41 @@ def default_sessions_db(home: Path | None = None) -> Path | None:
     return max(candidates, key=lambda item: item.stat().st_mtime)
 
 
-def parse_time(value) -> datetime.datetime | None:
-    """库里的时间统一成带时区的 UTC；解不开或为空返回 None。"""
-    if value is None:
+# 会话库里的时间是毫秒整数（现场 2775 行全是 int），工单库是 ISO 字符串。两套都要认：
+# 只认 ISO 的时候，`running` 那两档在真实会话库上一条都不会命中（每一行都落到
+# `no_activity_time` 的 ignored 里），巡检的绿是假的（AW-172 现场）。
+# 秒与毫秒的分界线与 `tools/idle_watch.py` 的 `as_millis` 同一条：10**11 秒是 5138 年，
+# 2026 年前的秒级时间戳一定在它以下。
+EPOCH_SECONDS_CUTOFF = 10**11
+
+
+def _from_epoch(number: float) -> datetime.datetime | None:
+    """秒级或毫秒级 epoch → UTC；小到不可能是时间戳的值不当时间。"""
+    if number <= 0:
         return None
+    if number < EPOCH_SECONDS_CUTOFF:
+        number *= 1000.0
+    try:
+        return datetime.datetime.fromtimestamp(number / 1000.0, datetime.timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def parse_time(value) -> datetime.datetime | None:
+    """库里的时间统一成带时区的 UTC；解不开或为空返回 None。
+
+    两种形状：毫秒 / 秒的 epoch 数字（会话库），和 ISO 字符串（工单库）。数字以字符串
+    形式存进来也按数字解——纯数字不可能是合法的 ISO 日期。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return _from_epoch(float(value))
     text = str(value).strip()
     if not text:
         return None
+    if text.lstrip("-").isdigit():
+        return _from_epoch(float(text))
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
     try:
@@ -232,7 +276,7 @@ def require_tables(conn: sqlite3.Connection, names, where: str) -> None:
         )
 
 
-# ---------------------------------------------------------------- 五类判定
+# ---------------------------------------------------------------- 六类判定
 
 
 def ticket_rows(conn: sqlite3.Connection, state: str) -> list[sqlite3.Row]:
@@ -401,7 +445,11 @@ def turn_is_active(row) -> bool:
 
 
 def scan_running_idle(ticket_conn, sessions_conn, now, idle_minutes, hits, ignored) -> None:
-    """running 尝试的执行会话超过 10 分钟没有活动（PRD-010 §4.3 S4 的阈值）。"""
+    """running 尝试的执行会话超过 10 分钟没有活动（PRD-010 §4.3 S4 的阈值）。
+
+    turn 还在跑时不按「久无活动」算，但它自己有一档：turn 挂了超过 6 小时
+    （`TURN_STUCK_HOURS`）就归 `running_turn_stuck`，单独计数——两档不合并。
+    """
     columns = table_columns(sessions_conn, "sessions")
     if "last_activity_at" not in columns:
         raise AuditError("SCHEMA_MISMATCH：会话库 sessions 表没有 last_activity_at 列")
@@ -434,6 +482,24 @@ def scan_running_idle(ticket_conn, sessions_conn, now, idle_minutes, hits, ignor
                             "detail": "会话库里查不到这条会话，无法看活动时间"})
             continue
         if turn_is_active(row):
+            # turn 在跑：先看它挂了多久。计时只能用 active_turn_started_at，
+            # last_activity_at 在 turn 在跑时不动，拿它算会把正常长构建误报。
+            started = parse_time(row["active_turn_started_at"])
+            minutes = (
+                max(0.0, (now - started).total_seconds() / 60.0) if started else None
+            )
+            if minutes is not None and minutes > TURN_STUCK_HOURS * 60.0:
+                hits.append({
+                    **base,
+                    "kind": RUNNING_TURN_STUCK,
+                    "title": titles.get(attempt["ticket_id"], ""),
+                    "detail": (
+                        f"尝试在跑，但 turn 挂着 {minutes / 60.0:.1f} 小时："
+                        "active_turn_started_at 一直没结，不是会话没有活动"
+                    ),
+                    "hours": round(minutes / 60.0, 1),
+                })
+                continue
             ignored.append({**base, "reason": "turn_active",
                             "detail": "会话正在跑这一轮，长命令不算久无活动"})
             continue
@@ -483,6 +549,7 @@ def scan(ticket_conn, sessions_conn, now=None, idle_minutes: float = SESSION_IDL
         "idle_minutes": idle_minutes,
         "awaiting_review_hours": AWAITING_REVIEW_HOURS,
         "awaiting_review_no_notice_minutes": AWAITING_REVIEW_NO_NOTICE_MINUTES,
+        "turn_stuck_hours": TURN_STUCK_HOURS,
         "hits": hits,
         "ignored": ignored,
         "summary": summary,
@@ -494,7 +561,7 @@ def scan(ticket_conn, sessions_conn, now=None, idle_minutes: float = SESSION_IDL
 
 def human_line(item: dict) -> str:
     """一行一条：`<类别> <等多久> <工单号> <标题>（细节）`。"""
-    if item["kind"] == WAITING_REVIEW:
+    if item["kind"] in (WAITING_REVIEW, RUNNING_TURN_STUCK):
         shown = f"{item['hours']:.1f}h"
     elif item["kind"] in (AWAITING_REVIEW_NO_NOTICE, RUNNING_IDLE):
         shown = f"{item['minutes']:.1f}min"
@@ -505,7 +572,7 @@ def human_line(item: dict) -> str:
 
 
 def summary_line(result: dict) -> str:
-    """末行固定五类各几条：全零也打，静默才看不出问题。"""
+    """末行固定六类各几条：全零也打，静默才看不出问题。"""
     parts = [f"{KIND_LABELS[kind]} {result['summary'][kind]} 条" for kind in KINDS]
     return "合计：" + "；".join(parts)
 
@@ -523,7 +590,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="wait_audit.py",
         description="扫一遍工单库与会话库：谁在等谁而没人知道（只读）。",
-        epilog="退出码：0 五类都为空；1 有命中；2 参数或库有问题。",
+        epilog="退出码：0 六类都为空；1 有命中；2 参数或库有问题。",
     )
     parser.add_argument(
         "--db", default=None, metavar="PATH",

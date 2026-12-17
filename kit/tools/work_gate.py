@@ -6,7 +6,7 @@
 
 用法：
     python tools/work_gate.py --ticket T-1              # 通过则退出 0
-    python tools/work_gate.py --ticket T-1 --repo {{WORKSPACE}}
+    python tools/work_gate.py --ticket T-1 --repo D:/AI工作区
     python tools/work_gate.py --list                     # 现在有哪些活跃尝试 + 在途集合长什么样（读不了库则非零退出）
     python tools/work_gate.py --list --json               # 同一份清单，机器可读
     python tools/work_gate.py --list --stalled-minutes 45 # 有单超过这个分钟数没落库就退出 1
@@ -389,7 +389,7 @@ def print_unreadable(error, db_path, verdict, stream=None):
     print(f"  {unreadable_advice(error.code, error.message, probe)}", file=stream)
 
 
-def active(db_path, unreadable=None):
+def active(db_path, unreadable=None, page_cache=None, snapshot=None):
     """列出所有带活跃尝试的工单：谁在做什么、等了多久，一眼能看到。
 
     每条带 `started_at`（尝试创建时间）与 `last_event_at`（本单最后一条事件时间）。
@@ -402,29 +402,24 @@ def active(db_path, unreadable=None):
     数据」；单张单读不出来则点名记进 `unreadable`（调用方传进来的列表，每项带
     `project_id` / `ticket_id` / `code` / `message`），其余照常列出。少掉的单照样看得见，
     只是不再用它换掉整张表。
+
+    读路径走 `TicketSnapshot`：只取 `--list` 真正消费的字段，同一趟里三处共用一份进程内
+    快照；不经过 `list_tickets` 的 `behind` 取数，不落盘、不跨进程。
     """
-    center = load_center()(db_path)
+    snapshot = snapshot or TicketSnapshot(db_path, unreadable)
     items = []
-    projects = center.execute("list_projects", {})
-    if not projects["ok"]:
-        raise CenterUnreadable(projects["error"]["code"], projects["error"]["message"],
-                               step="list_projects")
-    for project in projects["result"]["items"]:
+    for project in snapshot.projects:
         try:
-            tickets = pages(center, project["project_id"])
+            tickets = snapshot.project_tickets(project["project_id"])
         except CenterUnreadable as error:
             record_unreadable(unreadable, project["project_id"], None,
                               {"code": error.code, "message": error.message})
             continue
-        for ticket in tickets:
-            detail = center.execute("get_ticket", {"project_id": project["project_id"], "ticket_id": ticket["id"]})
-            if not detail["ok"]:
-                record_unreadable(unreadable, project["project_id"], ticket["id"], detail["error"])
-                continue
-            for attempt in detail["result"]["attempts"]:
-                if attempt["id"] == detail["result"]["current_attempt"] and attempt["state"] in ("dispatching", "running"):
+        for detail in tickets:
+            for attempt in detail["attempts"]:
+                if attempt["id"] == detail["current_attempt"] and attempt["state"] in ("dispatching", "running"):
                     items.append({
-                        "project_id": project["project_id"], "ticket_id": ticket["id"],
+                        "project_id": project["project_id"], "ticket_id": detail["id"],
                         "attempt_id": attempt["id"], "session_id": attempt["session_id"],
                         "state": attempt["state"], "created_at": attempt["created_at"],
                         "started_at": attempt["created_at"],
@@ -472,6 +467,143 @@ def last_event_times(db_path, ticket_ids):
         return {row[0]: row[1] for row in rows if row[1]}
     except sqlite3.Error as exc:
         raise CenterUnreadable("STORAGE_ERROR", f"{type(exc).__name__}: {exc}", step="events") from exc
+    finally:
+        conn.close()
+
+
+class SnapshotTicketError(RuntimeError):
+    """一张单的快照读不出来：带工单核心同样的 code / message 口径。"""
+
+    def __init__(self, code, message):
+        self.code = code
+        self.message = message
+        super().__init__(f"{code}: {message}")
+
+
+def _snapshot_ticket_rows(db_path, project_id):
+    """按项目号一次读出工单与其当前尝试的只读快照行（只发 SELECT）。
+
+    单独一个函数是为了让失败可被隔离到「这个项目的工单读取」这一步：SQLite 错误
+    在调用方转成 `CenterUnreadable(step="list_tickets")`，与以前 list_tickets 的
+    出错步骤口径一致。
+    """
+    sql = ("SELECT t.*, a.state AS attempt_state, a.session_id AS attempt_session_id,"
+           " a.created_at AS attempt_created_at"
+           " FROM tickets t LEFT JOIN attempts a ON a.id=t.current_attempt"
+           " WHERE t.project_id=? ORDER BY t.created_at, t.id")
+    try:
+        conn = sqlite3.connect(str(db_path))
+    except sqlite3.Error as exc:
+        raise CenterUnreadable("STORAGE_ERROR", f"{type(exc).__name__}: {exc}", step="list_tickets") from exc
+    try:
+        conn.row_factory = sqlite3.Row
+        return [dict(row) for row in conn.execute(sql, (project_id,))]
+    except sqlite3.Error as exc:
+        raise CenterUnreadable("STORAGE_ERROR", f"{type(exc).__name__}: {exc}", step="list_tickets") from exc
+    finally:
+        conn.close()
+
+
+def _snapshot_criteria(raw):
+    """与工单核心 `json_column` 同一口径：解不开留住原文并兜成单元素列表。"""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return []
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        value = raw
+    return value if isinstance(value, list) else [value]
+
+
+def snapshot_ticket(row, merges):
+    """把一行快照折成与 `get_ticket` 同形的工单对象；只带 `--list` 消费的字段。"""
+    raw = dict(row)
+    attempt_state = raw.pop("attempt_state", None)
+    attempt_session = raw.pop("attempt_session_id", None)
+    attempt_created = raw.pop("attempt_created_at", None)
+    attempts = []
+    if raw.get("current_attempt") and attempt_state is not None:
+        attempts.append({"id": raw["current_attempt"], "state": attempt_state,
+                         "session_id": attempt_session, "created_at": attempt_created})
+    raw["criteria"] = _snapshot_criteria(raw.get("criteria"))
+    raw["attempts"] = attempts
+    raw["merges"] = merges
+    return raw
+
+
+class TicketSnapshot:
+    """一次 `--list` 进程内的只读工单快照：只活在这一趟里，不跨进程、不落盘。
+
+    以前同一次 `--list` 会把每个项目经 `list_tickets` 翻一遍（每条工单现算 behind，
+    各起一个 git 子进程），再为在途表与项目现场各调一次 `get_ticket`（724 次核心调用）。
+    这里只读三张表里实际用到的字段，按项目号懒加载并缓存；`behind` 与对外 `list_tickets`
+    一字未改，仍由公开接口每次现算。
+    """
+
+    def __init__(self, db_path, unreadable=None, center=None):
+        self.db_path = Path(db_path)
+        self.unreadable = unreadable
+        self.center = center or load_center()(db_path)
+        listed = self.center.execute("list_projects", {})
+        if not listed["ok"]:
+            raise CenterUnreadable(listed["error"]["code"], listed["error"]["message"],
+                                   step="list_projects")
+        self.projects = listed["result"]["items"]
+        self._by_id = {item["project_id"]: item for item in self.projects}
+        self._tickets = {}
+        self._merges = None
+
+    def project_by_id(self, project_id):
+        return self._by_id.get(project_id)
+
+    def project_for_root(self, repo):
+        repo = Path(repo).resolve()
+        best = None
+        for item in self.projects:
+            root = Path(item["root"]).resolve()
+            if same_root(root, repo) or repo.is_relative_to(root):
+                if best is None or len(root.parts) > len(Path(best["root"]).parts):
+                    best = item
+        return best
+
+    def _merged(self):
+        if self._merges is None:
+            merged = {}
+            for row in _snapshot_merge_rows(self.db_path):
+                merged.setdefault(row["ticket_id"], []).append(row)
+            self._merges = merged
+        return self._merges
+
+    def project_tickets(self, project_id):
+        if project_id in self._tickets:
+            return list(self._tickets[project_id])
+        rows = _snapshot_ticket_rows(self.db_path, project_id)
+        merges = self._merged()
+        tickets = []
+        for row in rows:
+            try:
+                ticket = snapshot_ticket(row, merges.get(row["id"], []))
+            except Exception as exc:  # noqa: BLE001 - 单张坏不该让其余单一起消失
+                code = exc.code if isinstance(exc, SnapshotTicketError) else "INVALID_INPUT"
+                message = exc.message if isinstance(exc, SnapshotTicketError) else f"{type(exc).__name__}: {exc}"
+                record_unreadable(self.unreadable, project_id, row.get("id"),
+                                  {"code": code, "message": message})
+                continue
+            tickets.append(ticket)
+        self._tickets[project_id] = list(tickets)
+        return tickets
+
+
+def _snapshot_merge_rows(db_path):
+    try:
+        conn = sqlite3.connect(str(db_path))
+    except sqlite3.Error as exc:
+        raise CenterUnreadable("STORAGE_ERROR", f"{type(exc).__name__}: {exc}", step="list_tickets") from exc
+    try:
+        conn.row_factory = sqlite3.Row
+        return [dict(row) for row in conn.execute("SELECT * FROM merges ORDER BY rowid")]
+    except sqlite3.Error as exc:
+        raise CenterUnreadable("STORAGE_ERROR", f"{type(exc).__name__}: {exc}", step="list_tickets") from exc
     finally:
         conn.close()
 
@@ -581,13 +713,21 @@ def round_header(text):
     return "\n".join(lines)
 
 
-def pages(center, project_id):
+def pages(center, project_id, page_cache=None):
     """一个项目的全部工单列表项，翻页翻完。
 
     以前 `active()` 只取第一页 100 张（AW-163）：ai-workspace 已经超过 100 张，最新建的
     那几张永远不进表——本单自己的 AW-163 当时正在跑，却不在在途清单里。一个会漏掉最新
     工单的「谁在做」清单，比一张单读不出来更安静，也更贵。
+
+    `page_cache` 是**一次 `--list` 一份的空快照**（`main()` 里建、传到底）：同一个项目
+    在一次运行里会被 `active()`、`project_tickets()`、`unclosed_round()` 各扫一遍，而每次
+    翻页都要把那一页每张单的 `behind` 现算一遍（`git` 进程一条一个，PRD-016 §1）。
+    按项目号缓存，这一趟就只翻一次；**不跨运行、不落盘**——跨调用缓存会让同一个 head 在
+    相邻两次调用里给出两个值，那是 PRD-016 §3 第 3 条的排除项。
     """
+    if page_cache is not None and project_id in page_cache:
+        return list(page_cache[project_id])
     tickets = []
     offset = 0
     while True:
@@ -598,21 +738,26 @@ def pages(center, project_id):
         page = listed["result"]["items"]
         tickets.extend(page)
         if len(page) < 100:
-            return tickets
+            break
         offset += len(page)
+    if page_cache is not None:
+        # 存一份、给一份：调用方拿到的列表不是快照本身，改它不影响下一次读。
+        page_cache[project_id] = list(tickets)
+    return tickets
 
 
-def tickets_of(center_path, project_id, unreadable=None):
+def tickets_of(center_path, project_id, unreadable=None, page_cache=None):
     """按项目号取每一张单的详情：`pages()` 翻完页，再逐张 `get_ticket`。
 
     与 `project_tickets` 共用这一份翻页：`--list` 现在会读**别的项目**的现场
     （轮次属于谁就按谁判），两边各写一份就会一边翻完、一边只看第一页。
     传了 `unreadable` 时，单张单读不出来就点名后跳过（AW-163）；不传时一律抛
     `CenterUnreadable`——`--ticket` 那道门要的是「能不能全读通」，不是点名。
+    传了 `page_cache` 时复用同一趟里已经翻过的那一份（见 `pages()`）。
     """
     center = load_center()(center_path)
     tickets = []
-    for item in pages(center, project_id):
+    for item in pages(center, project_id, page_cache):
         detail = center.execute("get_ticket", {"project_id": project_id, "ticket_id": item["id"]})
         if not detail["ok"]:
             record_unreadable(unreadable, project_id, item["id"], detail["error"])
@@ -630,7 +775,7 @@ def project_by_id(center_path, project_id):
     return next((item for item in listed["result"]["items"] if item["project_id"] == project_id), None)
 
 
-def project_tickets(center_path, repo=REPO, unreadable=None):
+def project_tickets(center_path, repo=REPO, unreadable=None, page_cache=None):
     """返回 (项目, 工单详情列表)；没传 `unreadable` 时读不出来一律抛 CenterUnreadable。"""
     found, error = registered_project(center_path, repo)
     if error is not None:
@@ -638,7 +783,7 @@ def project_tickets(center_path, repo=REPO, unreadable=None):
     if found is None:
         raise CenterUnreadable("PROJECT_NOT_REGISTERED", f"{Path(repo).resolve()} 不属于任何已注册项目",
                                step="register_project")
-    return found, tickets_of(center_path, found["project_id"], unreadable)
+    return found, tickets_of(center_path, found["project_id"], unreadable, page_cache)
 
 
 def ticket_backing(tickets):
@@ -808,7 +953,7 @@ def closing_commit(repo=REPO, center_path=None):
             "detail": f"收尾提交：{round_no}"}
 
 
-def project_snapshot(center_path, repo=REPO, unreadable=None):
+def project_snapshot(center_path, repo=REPO, unreadable=None, page_cache=None, snapshot=None):
     """一次读全项目现场，`--list` 的三件事都从这一份快照读。
 
     三件事是：谁在做（`active()` 的表）、本轮收了没有（`unclosed_round()`）、收尾会不会
@@ -817,14 +962,13 @@ def project_snapshot(center_path, repo=REPO, unreadable=None):
 
     返回 `None` 表示项目没注册——那是「判不了」，不是「什么都没有」，调用方要分开说。
     库读不了仍抛 `CenterUnreadable`；传了 `unreadable` 时单张单读不出来只点名（AW-163）。
+    传了 `snapshot` 时直接复用同一次 `--list` 进程内的那一份快照。
     """
-    try:
-        found, tickets = project_tickets(center_path, repo, unreadable)
-    except CenterUnreadable as error:
-        if error.code == "PROJECT_NOT_REGISTERED":
-            return None
-        raise
-    return snapshot_from(found["project_id"], tickets)
+    snapshot = snapshot or TicketSnapshot(center_path, unreadable)
+    found = snapshot.project_for_root(repo)
+    if found is None:
+        return None
+    return snapshot_from(found["project_id"], snapshot.project_tickets(found["project_id"]))
 
 
 def snapshot_from(project_id, tickets):
@@ -917,7 +1061,7 @@ def describe_pool(snapshot, now=None, max_days=None):
     return lines, stale
 
 
-def unclosed_round(snapshot, repo=REPO, center_path=None):
+def unclosed_round(snapshot, repo=REPO, center_path=None, page_cache=None, center_snapshot=None):
     """本轮该收却没收：返回 (轮次, 进失败集合的说明, 旁注)。
 
     三个条件同时成立才报：**这一轮所属的那个项目**在途集合为空、`tasks/round.md`
@@ -949,7 +1093,10 @@ def unclosed_round(snapshot, repo=REPO, center_path=None):
     # 报上来的那份一字未动，下一轮 `--list` 照样红。
     status_file = "tasks/round.md"
     if owner != here:
-        found = project_by_id(center_path, owner) if center_path else None
+        if center_snapshot is not None:
+            found = center_snapshot.project_by_id(owner)
+        else:
+            found = project_by_id(center_path, owner) if center_path else None
         if found is None:
             return None, None, (
                 f"本轮 {round_no} 属于项目 {owner}（{round_file} 的 `项目：` 行），"
@@ -970,7 +1117,11 @@ def unclosed_round(snapshot, repo=REPO, center_path=None):
             return None, None, (
                 f"本轮 {round_no} 属于项目 {owner}；那边写着 状态：{remote_status}，本项目不为它报。")
         status = remote_status
-        target_snapshot = snapshot_from(owner, tickets_of(center_path, owner))
+        if center_snapshot is not None:
+            other_tickets = center_snapshot.project_tickets(owner)
+        else:
+            other_tickets = tickets_of(center_path, owner, page_cache=page_cache)
+        target_snapshot = snapshot_from(owner, other_tickets)
     if target_snapshot is None:
         return None, None, None
     landed = target_snapshot["landed"]
@@ -1043,8 +1194,14 @@ def main(argv):
             config = f"；配置 {resolution.config}" if resolution.config is not None else ""
             print(f"中心库：{db_path}（{resolution.source}{config}）", file=sys.stderr)
         unreadable: list = []
+        # 一次 `--list` 一份的空快照：同一个项目在下面三处各自会被扫到，按项目号只翻一次
+        # （PRD-016）。它只活在这一趟里，不跨运行、不落盘。
+        page_cache: dict = {}
+        ticket_snapshot = None
         try:
-            items = active(db_path, unreadable)
+            # 一次 --list 一份的进程内只读快照：三处读现场共用，不跨进程、不落盘。
+            ticket_snapshot = TicketSnapshot(db_path, unreadable)
+            items = active(db_path, unreadable, page_cache, snapshot=ticket_snapshot)
         except CenterUnreadable as error:
             # 库本身读不了就必须非零退出：零行 + 退出 0 等于宣称「没有人在做」。
             # 单单读不出来（AW-163）不进这里：那一种要「其余照常 + 这几张点名」。
@@ -1083,7 +1240,7 @@ def main(argv):
             print(f"  判据：最后事件时间距今超过 {threshold} 分钟。要么去问它一句，"
                   "要么 recover_ticket 换一张再跑；不要看着不动当它在做。", file=sys.stderr)
         try:
-            snapshot = project_snapshot(db_path, args.repo, unreadable)
+            snapshot = project_snapshot(db_path, args.repo, unreadable, page_cache, snapshot=ticket_snapshot)
         except CenterUnreadable as error:
             # 清单已经打印出来了，但「在途集合长什么样」「本轮收了没有」判不了：同样非零。
             print_unreadable(error, db_path, "清单打印出来了，但判不了在途集合与本轮收没收。")
@@ -1099,7 +1256,8 @@ def main(argv):
                       "没打算现在做就先 cancel_ticket 或在库里排成 planned。", file=sys.stderr)
         round_no, unclosed, round_note = None, None, None
         try:
-            round_no, unclosed, round_note = unclosed_round(snapshot, args.repo, db_path)
+            round_no, unclosed, round_note = unclosed_round(
+                snapshot, args.repo, db_path, page_cache, center_snapshot=ticket_snapshot)
         except CenterUnreadable as error:
             # 轮次属于别的项目时要读那个项目的现场；读不了同样非零，不把「判不了」当「收过了」。
             print_unreadable(error, db_path,

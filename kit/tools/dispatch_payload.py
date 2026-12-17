@@ -16,16 +16,18 @@ icon 不能用、这次不要贴 PSD」这种现场；把整条消息交给机�
 判不了 Why 写得好不好——那句「Why 必须能改变执行中的判断」是验收会话判的
 （判据 C4 就是拦「生成器保证 Why 有效」这种话）。
 
-    python tools/dispatch_payload.py --ticket AW-111 --context .data/untracked/AW-111/context.md
-    python tools/dispatch_payload.py --ticket AW-111 --context <文件> --json   # 给机器读
+    python {{WORKSPACE}}/tools/dispatch_payload.py --ticket AW-111 --context .data/untracked/AW-111/context.md
+    python {{WORKSPACE}}/tools/dispatch_payload.py --ticket AW-111 --context <文件> --json   # 给机器读
 
-stdout 的形状（骨架段五行 + 分隔线 + 现场段原文）：
+stdout 的形状（骨架段五行 + 自动生成段 + 分隔线 + 现场段原文）：
 
     工单：AW-111（project_id=ai-workspace，项目根 {{WORKSPACE}}）
     协调会话 id：…（tickets.owner_session_id 的原值，缺了执行会话没处回执）
-    开工第一步：用 get_ticket 取当前 attempt 与判据（criteria 已到 v2，以库为准）；再 bind_session
+    开工第一步：先用 cindy_helper 的 call_tool 调 get_current_session_id 自取 session id（原样用，不拼、不从路径猜），再跑 python {{WORKSPACE}}/tools/start_ticket.py --ticket AW-111 --session-id <自取>……
     开工方式：项目根是 git 仓库 → git worktree add .worktrees/AW-111 -b ticket/AW-111 master……
-    回执怎么发：python tools/receipt_payload.py --ticket AW-111 打印 send_to_session 的完整 args
+    回执怎么发：python {{WORKSPACE}}/tools/receipt_payload.py --ticket AW-111 打印 send_to_session 的完整 args
+    --- 自动生成：PRD 引用与相关单（不是协调会话手写） ---
+    prd_path：… / 版本行：… / 引用条目原文 / 关联单 / 最近已合并单摘要
     --- 现场段（派单人写的，不是库里的字段） ---
     Why：…
     How：…
@@ -41,8 +43,10 @@ target 也是这一列。
 
 **任一条件不满足时 stdout 一个字节都不打印**（没有 `--context`、文件不存在、内容为空、
 缺 Why / How / What / 最容易做歪的地方 任一节、某节正文为空、Why 是纯指针、owner 为空、
-没有尝试、状态不在 `dispatching` / `running`）：打印到一半再报错，半条派单消息就会被
-贴出去，那正是 NC-007 的同一种失效。原因只往 stderr 写，且点名是哪一节。
+没有尝试、状态不在 `dispatching` / `running`、缺或空 `prd_refs` 报 `PRD_REFS_MISSING`、
+任一引用格式坏/编号与 `prd_path` 不匹配/PRD 文件读不到/条目没有定义行报
+`PRD_REF_NOT_FOUND`）：打印到一半再报错，半条派单消息就会被
+贴出去，那正是 NC-007 的同一种失效。原因只往 stderr 写，且点名是哪一节或哪一条引用。
 
 退出码：0 打印骨架段 + 现场段；2 参数、库或内容不满足（原因写 stderr）。
 """
@@ -51,6 +55,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -232,8 +237,9 @@ def render_skeleton(ticket, project_root, repo_kind):
     # 也让同一条消息在 PowerShell 与 bash 里都能原样粘贴）。
     shown_root = str(project_root).replace("\\", "/")
     if repo_kind == "git":
-        how = (f"开工方式：项目根是 git 仓库 → git worktree add .worktrees/{ticket_id} "
-               f"-b ticket/{ticket_id} master，之后只在这棵树里改")
+        how = (f"开工方式：项目根是 git 仓库 → 工作树已在 .worktrees/{ticket_id} "
+               f"（分支 ticket/{ticket_id}），由 start_ticket.py 创建或复用，"
+               f"之后只在这棵树里改")
     else:
         how = ("开工方式：项目根不是 git 仓库 → submit_result 传 repo_kind=non_git，"
                "head_sha/base_sha 都不传")
@@ -241,23 +247,208 @@ def render_skeleton(ticket, project_root, repo_kind):
         f"工单：{ticket_id}（project_id={ticket['project_id']}，项目根 {shown_root}）",
         f"协调会话 id：{ticket['owner_session_id']}"
         "（tickets.owner_session_id 的原值，缺了执行会话没处回执）",
-        f"开工第一步：用 get_ticket 取当前 attempt 与判据"
-        f"（criteria 已到 v{ticket['criteria_version']}，以库为准）；再 bind_session"
-        f"（project_root 写 {shown_root}）",
+        f"开工第一步：先用 cindy_helper 的 call_tool 调 get_current_session_id"
+        f"自取 session id（原样用，不拼、不从路径猜），再跑 "
+        f"python {{WORKSPACE}}/tools/start_ticket.py --ticket {ticket_id} "
+        f"--session-id <自取> 一条命令开工：它完成核对、幂等绑定、建或复用"
+        f".worktrees/{ticket_id} 与 ticket/{ticket_id} 分支，并打印 criteria"
+        f"（已到 v{ticket['criteria_version']}）、prd_refs 条目原文与回执命令；"
+        f"具体 attempt 与判据以 get_ticket 读到的当前值为准"
+        f"（失败非零退出且不改工单状态）",
         how,
-        f"回执怎么发：python tools/receipt_payload.py --ticket {ticket_id} "
+        f"回执怎么发：python {{WORKSPACE}}/tools/receipt_payload.py --ticket {ticket_id} "
         f"打印 send_to_session 的完整 args；target_session_id 不能省，"
         f"send_to_session 要经 cindy_helper 的 call_tool 调",
     ]
 
 
 CONTEXT_SEPARATOR = "--- 现场段（派单人写的，不是库里的字段） ---"
+AUTO_SEPARATOR = "--- 自动生成：PRD 引用与相关单（不是协调会话手写） ---"
+
+# 与 task_center 的 prd_refs 校验同一套口径：格式、文件名里的 PRD 编号、定义行。
+PRD_REF_PATTERN = re.compile(r"^PRD-(\d{3})#(R|AC)(\d{2})$")
+PRD_FILE_NUMBER = re.compile(r"PRD-(\d{3})(?!\d)")
+VERSION_LINE = re.compile(r"^\s*-?\s*版本[：:]\s*(.+)$")
+HEADING_LINE = re.compile(r"^#{1,6}\s")
 
 
-def render(ticket, project_root, repo_kind, raw_context):
-    """骨架段 + 分隔线 + 现场段原文；现场段一个字都不改。"""
+def load_prd_refs(ticket):
+    """读出工单的 prd_refs 并转成列表；缺列、空值或空列表都报 PRD_REFS_MISSING。"""
+    if "prd_refs" not in ticket or ticket.get("prd_refs") is None:
+        raise PayloadError(
+            "PRD_REFS_MISSING：工单缺少 prd_refs（列不存在或为空）："
+            "派发前必须声明依据 PRD 的哪些条目，一条都不打印"
+        )
+    raw = ticket.get("prd_refs")
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raise PayloadError(
+                "PRD_REFS_MISSING：工单的 prd_refs 为空：派发前必须声明依据 PRD 的哪些条目"
+            )
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise PayloadError(
+                f"PRD_REF_NOT_FOUND：prd_refs 不是合法 JSON（{exc}），无法解析引用"
+            ) from exc
+    if not isinstance(raw, list):
+        raise PayloadError("PRD_REFS_MISSING：prd_refs 不是列表，视为没有声明引用")
+    if not raw:
+        raise PayloadError(
+            "PRD_REFS_MISSING：工单的 prd_refs 是空列表：派发前必须声明依据 PRD 的哪些条目"
+        )
+    return raw
+
+
+def extract_prd_refs(ticket, project_root):
+    """校验并抽取每条 prd_refs 的条目原文与 PRD 版本行；任一失败报 PRD_REF_NOT_FOUND。"""
+    refs = load_prd_refs(ticket)
+    prd_path = (ticket.get("prd_path") or "").strip()
+    file_numbers = PRD_FILE_NUMBER.findall(Path(prd_path).name)
+    file_number = file_numbers[0] if file_numbers else None
+
+    for item in refs:
+        if not isinstance(item, str) or PRD_REF_PATTERN.fullmatch(item) is None:
+            raise PayloadError(
+                f"PRD_REF_NOT_FOUND：引用 {item!r} 格式非法"
+                "（应为 PRD-<三位编号>#<R|AC><两位编号>）"
+            )
+        match = PRD_REF_PATTERN.fullmatch(item)
+        if file_number is None or match.group(1) != file_number:
+            raise PayloadError(
+                f"PRD_REF_NOT_FOUND：引用 {item} 的 PRD 编号与 prd_path {prd_path} 不匹配"
+                f"（文件名里的编号：{('PRD-' + file_number) if file_number else '缺失'}）"
+            )
+
+    try:
+        content = (Path(project_root) / prd_path).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PayloadError(
+            f"PRD_REF_NOT_FOUND：PRD 文件读不到 {prd_path}（{type(exc).__name__}: {exc}）；"
+            f"无法解析引用 {', '.join(str(ref) for ref in refs)}"
+        ) from exc
+
+    lines = content.splitlines()
+    version_line = None
+    for line in lines:
+        if VERSION_LINE.match(line):
+            version_line = line.strip()
+            break
+
+    entries = []
+    for item in refs:
+        entry_id = item.split("#", 1)[1]
+        table_pattern = re.compile(r"^\|\s*" + re.escape(entry_id) + r"\s*\|")
+        heading_pattern = re.compile(
+            r"^#{2,4}\s*" + re.escape(entry_id) + r"(\s|：|:|$)"
+        )
+        found = None
+        for index, line in enumerate(lines):
+            if table_pattern.match(line):
+                found = line
+                break
+            if heading_pattern.match(line):
+                body = [line]
+                cursor = index + 1
+                while cursor < len(lines) and not HEADING_LINE.match(lines[cursor]):
+                    body.append(lines[cursor])
+                    cursor += 1
+                while len(body) > 1 and not body[-1].strip():
+                    body.pop()
+                found = "\n".join(body)
+                break
+        if found is None:
+            raise PayloadError(
+                f"PRD_REF_NOT_FOUND：引用 {item} 在 {prd_path} 里没有定义行"
+                f"（只认 Markdown 表格行 | {entry_id} | 或 2–4 级标题 {entry_id}，"
+                "正文里顺带提到不算）"
+            )
+        entries.append((item, found))
+
+    return prd_path, version_line, entries
+
+
+def related_tickets(conn, ticket_id):
+    """通过 ticket_links 查本单的 blocked_by / related 关联单与当前 state；不读 rides_with。"""
+    try:
+        rows = conn.execute(
+            "SELECT kind, CASE WHEN from_ticket=? THEN to_ticket ELSE from_ticket END AS other "
+            "FROM ticket_links WHERE (from_ticket=? OR to_ticket=?) "
+            "AND kind IN ('blocked_by','related') ORDER BY rowid",
+            (ticket_id, ticket_id, ticket_id),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    result = []
+    seen = set()
+    for row in rows:
+        key = (row["kind"], row["other"])
+        if key in seen:
+            continue
+        seen.add(key)
+        other = conn.execute(
+            "SELECT state FROM tickets WHERE id=?", (row["other"],)
+        ).fetchone()
+        state = other["state"] if other is not None else "未知"
+        result.append({"kind": row["kind"], "ticket_id": row["other"], "state": state})
+    return result
+
+
+def latest_merged_summary(conn, ticket_id, prd_path):
+    """同一 prd_path 最近一张已合并单（不含本单）的最新一条 submissions.summary。"""
+    try:
+        row = conn.execute(
+            "SELECT t.id AS ticket_id FROM merges m JOIN tickets t ON t.id = m.ticket_id "
+            "WHERE t.prd_path=? AND t.id<>? "
+            "ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1",
+            (prd_path, ticket_id),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    if row is None:
+        return None
+    merged_ticket = row["ticket_id"]
+    try:
+        sub = conn.execute(
+            "SELECT s.summary FROM submissions s JOIN attempts a ON a.id = s.attempt_id "
+            "WHERE a.ticket_id=? ORDER BY s.rowid DESC LIMIT 1",
+            (merged_ticket,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        sub = None
+    summary = None
+    if sub is not None and sub["summary"] is not None:
+        compact = " ".join(str(sub["summary"]).split())
+        summary = compact or None
+    return {"ticket_id": merged_ticket, "summary": summary}
+
+
+def render_auto(prd_path, version_line, entries, links, merged):
+    """自动生成段：PRD 版本与条目原文、ticket_links 相关单、最近已合并单摘要。"""
+    lines = [AUTO_SEPARATOR]
+    lines.append(f"prd_path：{prd_path}")
+    lines.append(f"版本行：{version_line if version_line else '（PRD 文件里没有匹配到的版本行）'}")
+    for ref, text in entries:
+        lines.append(f"引用 {ref}：")
+        lines.append(text)
+    if links:
+        for item in links:
+            lines.append(
+                f"关联单：{item['kind']} {item['ticket_id']}（state={item['state']}）"
+            )
+    else:
+        lines.append("关联单：无（ticket_links 里没有 blocked_by / related）")
+    if merged is not None:
+        summary = merged.get("summary") or "（无 submissions.summary）"
+        lines.append(f"最近已合并单（同 prd_path）：{merged['ticket_id']} — {summary}")
+    return lines
+
+
+def render(ticket, project_root, repo_kind, raw_context, auto_lines):
+    """骨架段 + 自动段 + 分隔线 + 现场段原文；现场段一个字都不改。"""
     skeleton = render_skeleton(ticket, project_root, repo_kind)
-    return skeleton + [CONTEXT_SEPARATOR, raw_context.rstrip("\n")]
+    return skeleton + auto_lines + [CONTEXT_SEPARATOR, raw_context.rstrip("\n")]
 
 
 def build(db_path, ticket_id, project_id, context_path):
@@ -285,6 +476,9 @@ def build(db_path, ticket_id, project_id, context_path):
     try:
         ticket = read_ticket(conn, ticket_id, project_id)
         project_root = project_root_of(conn, ticket["project_id"])
+        prd_path, version_line, entries = extract_prd_refs(ticket, project_root)
+        links = related_tickets(conn, ticket["id"])
+        merged = latest_merged_summary(conn, ticket["id"], prd_path)
     finally:
         conn.close()
 
@@ -305,7 +499,8 @@ def build(db_path, ticket_id, project_id, context_path):
         )
 
     repo_kind = repo_kind_of(project_root)
-    lines = render(ticket, project_root, repo_kind, raw)
+    auto_lines = render_auto(prd_path, version_line, entries, links, merged)
+    lines = render(ticket, project_root, repo_kind, raw, auto_lines)
     return {
         "ticket": ticket_id,
         "project_id": ticket["project_id"],
@@ -316,6 +511,12 @@ def build(db_path, ticket_id, project_id, context_path):
         "state": ticket["state"],
         "repo_kind": repo_kind,
         "skeleton": render_skeleton(ticket, project_root, repo_kind),
+        "auto_generated": auto_lines,
+        "prd_path": prd_path,
+        "prd_version_line": version_line,
+        "prd_ref_entries": [{"ref": ref, "text": text} for ref, text in entries],
+        "related_tickets": links,
+        "latest_merged": merged,
         "context_path": str(context_path),
         "sections": sections,
         "lines": lines,
