@@ -72,13 +72,30 @@ BRIEF_CONTENT = """# 方案简报：启动注入测试
 
 ## 5. 执行包与顺序
 
-| 包名 | 对应结果与成功判据 | 写域 | 依赖 |
-| --- | --- | --- | --- |
-| E1 | 输出含路径与 §1/§5 | tools/start_ticket.py | 无 |
+### 本轮承诺包
+
+| 包名 | 对应结果与成功判据 | 写域 | 依赖 | 为什么不并入现有包 / 为什么现在做 |
+| --- | --- | --- | --- | --- |
+| E1 | 输出含路径与 §1/§5 | tools/start_ticket.py | 无 | 无同写域包可并入，规则前提必须现在做 |
+
+### 候选（不建单）
+
+- 候选：以后扩展启动打印到其它项目｜等本轮承诺包完成后再对账
 
 ## 6. 未决与默认值
 
 默认：不传 --brief 时行为不变。
+"""
+
+BRIEF_COMMIT_BLOCK = """### 本轮承诺包
+
+| 包名 | 对应结果与成功判据 | 写域 | 依赖 | 为什么不并入现有包 / 为什么现在做 |
+| --- | --- | --- | --- | --- |
+| E1 | 输出含路径与 §1/§5 | tools/start_ticket.py | 无 | 无同写域包可并入，规则前提必须现在做 |
+
+### 候选（不建单）
+
+- 候选：以后扩展启动打印到其它项目｜等本轮承诺包完成后再对账
 """
 
 CRITERIA = [
@@ -319,7 +336,7 @@ class BriefOption(Fixture):
         self.assertIn("## 1. 用户原话与真实目标", out)
         self.assertIn("启动目标：start_ticket 传 --brief 时打印简报路径与两节原文。", out)
         self.assertIn("## 5. 执行包与顺序", out)
-        self.assertIn("| E1 | 输出含路径与 §1/§5 | tools/start_ticket.py | 无 |", out)
+        self.assertIn("| E1 | 输出含路径与 §1/§5 | tools/start_ticket.py | 无 | 无同写域包可并入，规则前提必须现在做 |", out)
         ticket, attempt = self.db_state()
         self.assertEqual("running", ticket["state"])
         self.assertEqual(EXECUTOR, attempt["session_id"])
@@ -339,18 +356,66 @@ class BriefOption(Fixture):
         ticket_id, _, project = self.make_ticket(git=True)
         brief = self.root / "brief.md"
         brief.write_text(BRIEF_CONTENT.replace(
-            "| 包名 | 对应结果与成功判据 | 写域 | 依赖 |\n"
-            "| --- | --- | --- | --- |\n"
-            "| E1 | 输出含路径与 §1/§5 | tools/start_ticket.py | 无 |",
-            "这一节只写说明，没有四栏执行包。",
+            BRIEF_COMMIT_BLOCK,
+            "这一节只写说明，没有承诺包也没有候选。",
         ), encoding="utf-8")
         before = self.snapshot()
         code, out, err = self.run_start(EXECUTOR, brief_path=brief)
         self.assertNotEqual(0, code)
         self.assertIn("不合格", out + err)
         self.assertIn("执行包与顺序", out + err)
+        self.assertNotIn("方案简报：", out)
         self.assertEqual(before, self.snapshot(), "brief 不合格时库不应有任何改动")
         self.assertFalse((project / ".worktrees" / ticket_id).exists())
+
+    def test_legacy_and_invalid_two_state_briefs_refused_before_bind(self):
+        legacy = """| 包名 | 对应结果与成功判据 | 写域 | 依赖 |
+| --- | --- | --- | --- |
+| E1 | 输出含路径与 §1/§5 | tools/start_ticket.py | 无 |
+"""
+        variants = {
+            "legacy_single_table": (
+                BRIEF_CONTENT.replace(BRIEF_COMMIT_BLOCK, legacy),
+                ("本轮承诺包", "候选", "旧版单筒"),
+            ),
+            "missing_candidate": (
+                BRIEF_CONTENT.replace(
+                    "### 候选（不建单）\n\n- 候选：以后扩展启动打印到其它项目｜等本轮承诺包完成后再对账\n",
+                    "",
+                ),
+                ("候选",),
+            ),
+            "over_limit": (
+                BRIEF_CONTENT.replace(
+                    "| E1 | 输出含路径与 §1/§5 | tools/start_ticket.py | 无 | 无同写域包可并入，规则前提必须现在做 |",
+                    "| E1 | 输出含路径与 §1/§5 | tools/start_ticket.py | 无 | 无同写域包可并入，规则前提必须现在做 |\n"
+                    "| E2 | 测试全绿 | tools/test_start_ticket.py | E1 | 验证闸门必须现在做 |\n"
+                    "| E3 | 额外包 | tools/other.py | E2 | 超过上限应失败 |",
+                ),
+                ("超限", "最多 2"),
+            ),
+            "missing_why": (
+                BRIEF_CONTENT.replace(
+                    "| E1 | 输出含路径与 §1/§5 | tools/start_ticket.py | 无 | 无同写域包可并入，规则前提必须现在做 |",
+                    "| E1 | 输出含路径与 §1/§5 | tools/start_ticket.py | 无 |  |",
+                ),
+                ("为什么",),
+            ),
+        }
+        ticket_id, _, project = self.make_ticket(git=True)
+        brief = self.root / "brief.md"
+        for name, (text, needles) in variants.items():
+            with self.subTest(variant=name):
+                brief.write_text(text, encoding="utf-8")
+                before = self.snapshot()
+                code, out, err = self.run_start(EXECUTOR, brief_path=brief)
+                self.assertNotEqual(0, code, f"{name} 应被拒绝")
+                self.assertIn("不合格", out + err)
+                self.assertNotIn("方案简报：", out)
+                for needle in needles:
+                    self.assertIn(needle, out + err)
+                self.assertEqual(before, self.snapshot(), f"{name} 不应改库")
+                self.assertFalse((project / ".worktrees" / ticket_id).exists())
 
 
 class ReturnHint(Fixture):

@@ -87,13 +87,30 @@ BRIEF_CONTENT = """# 方案简报：派单注入测试
 
 ## 5. 执行包与顺序
 
-| 包名 | 对应结果与成功判据 | 写域 | 依赖 |
-| --- | --- | --- | --- |
-| E1 | 注入段含路径与三节原文 | tools/dispatch_payload.py | 无 |
+### 本轮承诺包
+
+| 包名 | 对应结果与成功判据 | 写域 | 依赖 | 为什么不并入现有包 / 为什么现在做 |
+| --- | --- | --- | --- | --- |
+| E1 | 注入段含路径与三节原文 | tools/dispatch_payload.py | 无 | 无同写域包可并入，规则前提必须现在做 |
+
+### 候选（不建单）
+
+- 候选：以后扩展注入到其它项目｜等本轮承诺包完成后再对账
 
 ## 6. 未决与默认值
 
 默认句子：未传 --brief 时保持旧输出。
+"""
+
+BRIEF_COMMIT_BLOCK = """### 本轮承诺包
+
+| 包名 | 对应结果与成功判据 | 写域 | 依赖 | 为什么不并入现有包 / 为什么现在做 |
+| --- | --- | --- | --- | --- |
+| E1 | 注入段含路径与三节原文 | tools/dispatch_payload.py | 无 | 无同写域包可并入，规则前提必须现在做 |
+
+### 候选（不建单）
+
+- 候选：以后扩展注入到其它项目｜等本轮承诺包完成后再对账
 """
 
 GOOD_CONTEXT = """# AW-111 派单现场
@@ -384,7 +401,7 @@ class BriefInjection(Fixture):
             self.assertIn(heading, out)
         for sentence in ("目标句子：派单消息自动注入简报的成功判据",
                          "边界句子：不改文档与任务中心",
-                         "| E1 | 注入段含路径与三节原文 | tools/dispatch_payload.py | 无 |"):
+                         "| E1 | 注入段含路径与三节原文 | tools/dispatch_payload.py | 无 | 无同写域包可并入，规则前提必须现在做 |"):
             self.assertIn(sentence, out)
         # 严格按位置：自动生成段之后、现场段之前。
         self.assertLess(out.index(AUTO_SEPARATOR), out.index("方案简报"))
@@ -417,22 +434,64 @@ class BriefInjection(Fixture):
         self.assertIn("no-such-brief.md", err)
         self.assertIn("不存在", err)
 
-    def test_bad_brief_refuses_with_zero_stdout(self):
+    def assert_brief_refused(self, text, *needles):
         self.add_project()
         self.make_git_root()
         self.add_ticket()
         self.add_attempt()
-        self.write_brief(BRIEF_CONTENT.replace(
-            "| 包名 | 对应结果与成功判据 | 写域 | 依赖 |\n"
-            "| --- | --- | --- | --- |\n"
-            "| E1 | 注入段含路径与三节原文 | tools/dispatch_payload.py | 无 |",
-            "这一节只写一句说明，没有四栏执行包。",
-        ))
+        self.write_brief(text)
         code, out, err = self.run_tool("--brief", str(self.brief_path))
         self.assertEqual(2, code)
         self.assertEqual("", out, "坏 brief 时 stdout 一个字节都不许有")
+        self.assertNotIn("方案简报", out)
+        self.assertNotIn("target_session_id", out)
         self.assertIn("不合格", err)
-        self.assertIn("执行包与顺序", err)
+        for needle in needles:
+            self.assertIn(needle, err)
+
+    def test_bad_brief_refuses_with_zero_stdout(self):
+        self.assert_brief_refused(
+            BRIEF_CONTENT.replace(
+                BRIEF_COMMIT_BLOCK,
+                "这一节只写一句说明，没有承诺包也没有候选。",
+            ),
+            "执行包与顺序",
+        )
+
+    def test_legacy_single_table_brief_refused(self):
+        legacy = """| 包名 | 对应结果与成功判据 | 写域 | 依赖 |
+| --- | --- | --- | --- |
+| E1 | 注入段含路径与三节原文 | tools/dispatch_payload.py | 无 |
+"""
+        self.assert_brief_refused(
+            BRIEF_CONTENT.replace(BRIEF_COMMIT_BLOCK, legacy),
+            "本轮承诺包",
+            "候选",
+            "旧版单筒",
+        )
+
+    def test_missing_candidate_brief_refused(self):
+        text = BRIEF_CONTENT.replace(
+            "### 候选（不建单）\n\n- 候选：以后扩展注入到其它项目｜等本轮承诺包完成后再对账\n",
+            "",
+        )
+        self.assert_brief_refused(text, "候选")
+
+    def test_over_limit_commitment_brief_refused(self):
+        text = BRIEF_CONTENT.replace(
+            "| E1 | 注入段含路径与三节原文 | tools/dispatch_payload.py | 无 | 无同写域包可并入，规则前提必须现在做 |",
+            "| E1 | 注入段含路径与三节原文 | tools/dispatch_payload.py | 无 | 无同写域包可并入，规则前提必须现在做 |\n"
+            "| E2 | 测试全绿 | tools/test_dispatch_payload.py | E1 | 验证闸门必须现在做 |\n"
+            "| E3 | 额外包 | tools/other.py | E2 | 超过上限应失败 |",
+        )
+        self.assert_brief_refused(text, "超限", "最多 2")
+
+    def test_missing_why_brief_refused(self):
+        text = BRIEF_CONTENT.replace(
+            "| E1 | 注入段含路径与三节原文 | tools/dispatch_payload.py | 无 | 无同写域包可并入，规则前提必须现在做 |",
+            "| E1 | 注入段含路径与三节原文 | tools/dispatch_payload.py | 无 |  |",
+        )
+        self.assert_brief_refused(text, "为什么")
 
     def test_without_brief_keeps_old_output_shape(self):
         self.add_project()

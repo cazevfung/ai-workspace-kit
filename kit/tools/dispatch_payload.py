@@ -287,7 +287,7 @@ def load_brief(brief_arg):
         raise PayloadError(
             f"--brief 文件读不出来：{brief_arg}（{type(exc).__name__}: {exc}）"
         ) from exc
-    _sections, problems = brief_gate.validate(text)
+    _sections, problems = brief_gate.validate(text, require_two_state=True)
     if problems:
         raise PayloadError(
             f"--brief 简报结构不合格：{brief_arg}：" + "；".join(problems)
