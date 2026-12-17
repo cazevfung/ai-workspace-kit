@@ -10,7 +10,7 @@
 
 在套件根跑 `python maintainer/sync_from_origin.py --origin D:/AI工作区`（退出码 0）。同步脚本打印的九项文件数：
 
-- 框架代码：`task_center` 7 个文件、`tools` 56 个、`tests` 40 个、`examples` 2 个；
+- 框架代码：`task_center` 7 个文件、`tools` 55 个、`tests` 40 个、`examples` 2 个；
 - 文档与钩子：`docs` 11 个、`.githooks` 1 个；
 - 技能：`skills/generic` 119 个文件（22 个通用技能）、`skills/workspace` 43 个文件（7 个工作区技能）；
 - 设计史：`design/PRD` 19 个文件；套件自有的 `kit/PRD/` 8 份、`kit/tasks/` 起步模板 4 件与 `panel/` 没有动。
