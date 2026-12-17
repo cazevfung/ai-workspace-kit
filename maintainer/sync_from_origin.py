@@ -75,6 +75,20 @@ KEEP_AS_IS = {
         "钉住收尾包的那条用例在非 git 工作树里判不全，按 project_doctor.is_repository() skip 并写明补法（AWK-115）",
     "kit/task_center/__main__.py":
         "INPUT_UNREADABLE（读不到 --input 时单独报）与「直接跑文件」的入口",
+    "kit/task_center/core.py":
+        "套件侧保留 repair_merge_provenance（AWK-125）与 revise_ticket 不传 criteria 时保留原判据（AWK-128）；原工作区当前没有这两项",
+    "kit/tools/next_action.py":
+        "AWK-127：同项目有 awaiting_review 单时不给 dispatch_execute；原工作区当前没有这条闸门",
+    "kit/docs/无人值守派单.md":
+        "AWK-127 的 §3/§4 判据与 §11 变更记录（同项目有 awaiting_review 就不派执行）",
+    "kit/docs/closing.md":
+        "AWK-123：套件自己的轮次与收尾说明（kit/tasks 只留起步模板四件，历史计划在仓库根 tasks/）",
+    "kit/tests/test_merge.py":
+        "AWK-125 的 repair_merge_provenance 核心用例；原工作区当前没有这个操作",
+    "kit/tests/test_revise_semantics.py":
+        "AWK-128 的 revise_ticket 不传 criteria 保留原判据用例；原工作区当前没有这条语义",
+    "kit/tools/test_next_action.py":
+        "AWK-127 的 awaiting_review 闸门用例；原工作区当前没有这条闸门",
     "kit/docs/protocol.md":
         "套件独有的两节：schema 面说明、发布类工单的提交落在哪里",
     "kit/tools/test_start_ticket.py":

@@ -8,19 +8,19 @@
 
 ### 同步了什么
 
-在套件根跑 `python maintainer/sync_from_origin.py --origin D:/AI工作区`（退出码 0）的当场输出：
+在套件根跑 `python maintainer/sync_from_origin.py --origin D:/AI工作区`（退出码 0）。首次同步脚本写入了 8 个 `task_center`、57 个 `tools`、42 个 `tests`、2 个 `examples`、10 个 `docs`、1 个 `.githooks`、119 个 `generic`、43 个 `workspace`、19 个 `PRD` 文件；把已手工对齐的套件独有文件登记进 `KEEP_AS_IS` 后在本分支重跑，最终输出是：
 
-- 框架代码：`task_center` 8 个文件、`tools` 57 个、`tests` 42 个、`examples` 2 个；
-- 文档与钩子：`docs` 10 个、`.githooks` 1 个；
+- 框架代码：`task_center` 7 个文件、`tools` 52 个、`tests` 40 个、`examples` 2 个；
+- 文档与钩子：`docs` 8 个、`.githooks` 1 个；
 - 技能：`skills/generic` 119 个文件（22 个通用技能）、`skills/workspace` 43 个文件（7 个工作区技能）；
 - 设计史：`design/PRD` 19 个文件；套件自有的 `kit/PRD/` 8 份、`kit/tasks/` 起步模板 4 件没有动。
-- 同步后的自动脱敏清理了 12 个文件里的本机用户名与真实会话 id；随后 `python maintainer/redact_for_public.py --check` 退出码 0。
+- 同步后的自动脱敏报告命中 11 个文件；`python maintainer/redact_for_public.py --check` 退出码 0。
 
 对外可见的新能力包括：中心库 schema 17 的 `prd_refs`（`create_ticket` / `revise_ticket` 可选传，`get_ticket` 返回，PRD 引用只认表格定义行或 2–4 级标题）；`tools/start_ticket.py` 一条命令完成核对、绑定、建/复用工作树并打印 criteria、`prd_refs` 条目原文与回执命令；`dispatch_payload.py` 在派单消息里自动装配 `prd_refs` 对应条目原文；PRD-016 的 `list_tickets` 并行取数与 `work_gate --list` 进程内只读快照；PRD-017 的 glob 测试并行（固定默认 4 worker）与预演/真实树相同时跳过第二次全量测试；以及 `patrol_prerun.py`、`storage_governance.py`、`test_prd_refs.py`、`test_behind_parallel.py`、`docs/cindy-host-tools.md`、`docs/record-notice-identity.md` 等新文件。套件原有的 `repair_merge_provenance`、`--fix-provenance` 与 `revise_ticket` 不传 `criteria` 时保留原判据的语义也保留在同步后的代码里。
 
 ### KEEP_AS_IS 怎么收口
 
-`KEEP_AS_IS` 里的套件独有文件没有直接删掉或让同步覆盖，而是逐件对照最新工作区合并：
+`KEEP_AS_IS` 里的套件独有文件没有直接删掉或让同步覆盖，而是逐件对照最新工作区合并；合并后仍带套件独有语义的文件也登记回 `KEEP_AS_IS`，保证再跑一次同步不会把它们冲掉：
 
 - `kit/tools/auto_merge.py`：合入 PRD-017 的 glob 并行（`GLOB_WORKERS_DEFAULT = 4`）与「预演树与真实树相同时跳过第二次全量测试」；保留套件三层测试命令解析（`.agents/ticket-config.json`）、`default_target`、`test_timeout_in`、源分支不领先时的提示，以及 `--record-only` 推来源、`--fix-provenance`、补完记录后清 journal 的语义。
 - `kit/tools/work_gate.py`：合入新版 `TicketSnapshot` 只读快照与页缓存；保留走 `tools/center_config.py` 的中心库发现。
