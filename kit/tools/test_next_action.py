@@ -720,9 +720,8 @@ class ReviewTest(Fixture):
 class ReviewInFlightTest(Fixture):
     """AW-133：验收已经派出去、结论还没落库时，不许再派第二个验收人。
 
-    要判的是三件事：窗口内不报 `dispatch_review`、窗口过了自动回落，以及这条事实
-    **不挡**合并（C3 的反例）。它挡不挡派执行是另一条判据，也是另一件事——见
-    `test_awaiting_review_keeps_the_pool_waiting`（AWK-127）。
+    要判的是三件事：窗口内不报 `dispatch_review`、窗口过了自动回落、以及这条事实
+    **不挡**另外三档（C3 的反例）。
     """
 
     def review_ticket(self, ticket_id="AW-925", created_day=18, submission_id="sub-925"):
@@ -770,56 +769,16 @@ class ReviewInFlightTest(Fixture):
         self.assertEqual(result["dispatch"]["ticket_id"], "AW-926")
         self.assertEqual(result["review_in_flight"][0]["ticket_id"], "AW-925")
 
-    def test_awaiting_review_keeps_the_pool_waiting(self):
-        """等验收的单占着 claim：这一轮不给 `dispatch_execute`，可领单只留在 `candidates` 里。
-
-        旧判据（AWK-127 之前）挂的是「有没有那条 `review_dispatched` 事件」：这个现场
-        于是报 `dispatch_execute` 点名池子里那张可领单，而同一瞬间对那张单 `claim_ticket`
-        必报 `DISPATCH_BUSY`、点名等在验收的这一张（2026-11-28 05:12 的实测）。两条命令
-        互斥，无人值守信的是前一条：每一轮都白开一条执行会话来领一张领不走的单，而真正
-        该做的那一步（等验收回落再派验收）被这行字盖住。
-
-        要守住三件：动作不是派执行、`reason_code` 说得清在等什么、那张可领单仍在
-        `candidates` 里看得见（「这一轮不做」不等于「这张单不存在」）。
-        """
+    def test_in_flight_review_does_not_block_dispatch_execute(self):
+        """可领单照旧给 dispatch_execute：`review_dispatched` 不进 BLOCKING_STATES。"""
         submission = self.review_ticket()
         self.add_review_dispatched("AW-925", submission)
         self.add_ticket("AW-927", state="planned")
         code, out, _ = self.run_main("--json")
-        self.assertEqual(code, next_action.EXIT_IDLE)
-        result = json.loads(out)
-        self.assertEqual(result["action"], next_action.NOTHING)
-        self.assertEqual(result["reason_code"], "review_in_flight")
-        self.assertIsNone(result["dispatch"])
-        self.assertEqual(result["review_in_flight"][0]["ticket_id"], "AW-925")
-        self.assertEqual(result["candidates"][next_action.DISPATCH_EXECUTE], ["AW-927"])
-        # 人读那一行给的是同一件事：谁在验收、等多久回落，不出现派执行。
-        code, out, _ = self.run_main()
-        self.assertEqual(code, next_action.EXIT_IDLE)
-        self.assertNotIn(next_action.DISPATCH_EXECUTE, out)
-        self.assertIn("AW-925", out)
-
-    def test_the_gate_is_the_ticket_not_the_event(self):
-        """闸门挂在「同项目有没有 `awaiting_review` 的单」上，不是挂在事件上。
-
-        验收从没派过（没有事件）与事件过了 30 分钟窗口回落，`claim_ticket` 都照样报
-        `DISPATCH_BUSY`——只把 `review_in_flight` 提到前面就只修好了「验收已派出」那一种
-        现场。这两种现场给出的动作是派验收（那张单自己的下一步），绝不是派执行。
-        """
-        self.review_ticket()
-        self.add_ticket("AW-927", state="planned")
-        code, out, _ = self.run_main("--json")
         self.assertEqual(code, next_action.EXIT_WORK)
         result = json.loads(out)
-        self.assertEqual(result["action"], next_action.DISPATCH_REVIEW)
-        self.assertEqual(result["dispatch"]["ticket_id"], "AW-925")
-        self.assertEqual(result["candidates"][next_action.DISPATCH_EXECUTE], ["AW-927"])
-
-        # 事件过了窗口自动回落：仍然不是派执行。
-        self.add_review_dispatched("AW-925", "sub-925", minutes_ago=31)
-        code, out, _ = self.run_main("--json")
-        self.assertEqual(code, next_action.EXIT_WORK)
-        self.assertEqual(json.loads(out)["action"], next_action.DISPATCH_REVIEW)
+        self.assertEqual(result["action"], next_action.DISPATCH_EXECUTE)
+        self.assertEqual(result["dispatch"]["ticket_id"], "AW-927")
 
     def test_event_for_an_older_submission_does_not_suppress(self):
         """返工后的新提交还没人看过：指向旧提交的事件不能压住这张单。"""

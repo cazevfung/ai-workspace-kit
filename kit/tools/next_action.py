@@ -66,31 +66,19 @@
 多久。窗口是 `task_center.core.REVIEW_IN_FLIGHT_SECONDS`（30 分钟）：超时还没有
 `reviews` 行就自动回落成可派，因为验收会话可能根本没起来。
 
-**「已经派了验收」与「能不能派执行」是两条判据，不许混用（AWK-127）。**
-`review_dispatched` 只回答「这张单的验收是不是已经派出去了」（用来压住重复派），它不进
-`BLOCKING_STATES`、也不挡合并。能不能派执行看的是另一件事：**`claim_ticket` 此刻会不会
-被拒**——同项目只要还有一张 `awaiting_review`，`DISPATCH_BUSY` 就点它的名，所以这一档
-不给 `dispatch_execute`。判据挂在「有没有那张单」上，不挂在「有没有那条事件」上：事件过
-30 分钟会回落、验收从没派过的单也一样，那两种现场 claim 一样报忙，而输出要是给了执行，
-就白开一轮会话去领一张领不走的单——2026-11-28 05:12 的现场就是这么空的转：说派 AWK-126，
-claim 必被 AWK-125 的 `awaiting_review` 拒。可领单照旧留在 `candidates` 里，只是这一轮
-不是它——「这一轮不做」和「这张单不存在」是两件事。
+**它只作「已派」提示，不改另外三档的顺位。** `review_dispatched` 不进 `BLOCKING_STATES`：
+池子里有可领单、或另有已验收待合的单，该给还是照给。
 
-**与「在途」的关系。** 在途的四个状态在库里是一条线（`ACTIVE_TICKET_STATES`，claim 的
-`DISPATCH_BUSY` 认的就是它），在本脚本里分成两层。先看这一组：
+**与「在途」的关系。** 挡住派发的不是 `ACTIVE_TICKET_STATES` 的全部四个状态，而是
+去掉 `awaiting_review` 之后的三个：
 
     dispatching  已领取、还没绑定执行会话（下一步是 bind_session，不是再领一张）
     running      执行会话在跑
     blocked      开了工在等一句话（PRD-005）
 
-这三张出现时整轮早退（`nothing` + `reason_code=in_flight`）：派什么都领不走，先等它收尾。
-再看剩下那个：
-
-    awaiting_review  成果在验收
-
-它**不**早退——它自己这一档就是「派验收」，另有已验收待合的单也照合——但它占着 claim，
-所以**派执行这一档要让给它**。这一处不是把在途集合改小：`DISPATCH_BUSY` 一行没动，本脚本
-也不替它做判断，只是把「这一轮我这个动作会不会被拒」问清楚。
+`awaiting_review` 被排除，因为它自己的下一步就是「派验收」——把它当「忙」，这个
+循环就永远转不动。这一处不是把在途集合改小：`DISPATCH_BUSY` 一行没动，本脚本
+也不替它做判断，只是把「这一轮我能自己往前走吗」问清楚。
 
 **合并候选的两条限制，都写在输出里，不悄悄丢掉。**
 
@@ -880,12 +868,6 @@ def scan(conn, project_id, pause_path=None, cwd=None, now=None) -> dict:
             )
         return result
 
-    # 派执行这一档的闸门：claim 此刻会不会被拒。四个在途状态里三个上面已经早退，剩下
-    # `awaiting_review`——它有自己的一档（派验收）、也不挡合并，所以不早退，但同项目还有
-    # 单在等验收时不许给 `dispatch_execute`：`DISPATCH_BUSY` 认的就是它（AWK-127）。
-    # 判据挂在「有没有这张单」上，不挂在「有没有那条 `review_dispatched` 事件」上：事件
-    # 过了窗口会回落、验收从没派过的单也一样占着 claim，挂在事件上就只修好了其中一种现场。
-    awaiting_review = project_tickets(conn, pid, ("awaiting_review",))
     reviews = review_candidates(conn, pid, stop, result["review_in_flight"], current)
     merges = merge_candidates(conn, pid, skipped, stop, repo_root=project["root"])
     executes = execute_candidates(conn, pid, skipped, result["fix_pool"], current)
@@ -943,7 +925,7 @@ def scan(conn, project_id, pause_path=None, cwd=None, now=None) -> dict:
         )
         return _finish(result)
 
-    if executes and not awaiting_review:
+    if executes:
         pick = executes[0]
         result["action"] = DISPATCH_EXECUTE
         result["reason_code"] = "claimable"

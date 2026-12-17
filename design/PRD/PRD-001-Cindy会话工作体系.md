@@ -1,8 +1,8 @@
 # PRD-001：基于 Cindy 对话框的 AI 工作体系
 
-- 状态：总体方向与集中工单方案已获用户认可，按阶段推进；本机工单核心与项目候选层已实现并测试，真实会话适配未开始。0.12 只把「回执的收件人是谁、他不在时怎么办、谁有权收尾」定下来：收件人 = 当前 owner、`claim` 之后由派单器接替到常驻会话、`answer_ticket` 与 `record_notice` 同一把尺，并追加 AC15 / AC16 与文末变更记录一行
-- 版本：0.12
-- 日期：2026-11-23
+- 状态：总体方向与集中工单方案已获用户认可，按阶段推进；本机工单核心与项目候选层已实现并测试，真实会话适配未开始。0.12 只把「回执的收件人是谁、他不在时怎么办、谁有权收尾」定下来：收件人 = 当前 owner、`claim` 之后由派单器接替到常驻会话、`answer_ticket` 与 `record_notice` 同一把尺，并追加 AC15 / AC16 与文末变更记录一行；0.13 追加「派单上下文与 PRD 引用」：工单可选 `prd_refs`、`dispatch_payload.py` 自动装配 PRD 条目与相关单摘要、`tools/start_ticket.py` 一条命令启动需求，并追加 AC17 / AC18 / AC19；0.14 只回填 AC17–AC19 的状态与证据
+版本：0.14
+日期：2026-12-16
 - 所属项目：{{WORKSPACE}}
 - 当前实施范围：先建设和测试本机工单核心，再接入真实 Cindy 会话。不开启定时自动化，不修改其他业务项目。
 
@@ -78,7 +78,7 @@ PRD 可以修订和归档，但历史版本不得被无记录地覆盖。文件�
 | --- | --- |
 | 项目 | 稳定标识、名称、Cindy 项目路径、说明文档入口；登记错了可撤销（有工单时拒绝撤销） |
 | PRD | 稳定标识、版本、文档位置、状态与变更说明 |
-| 工单 | 标识、项目、PRD 版本、目标、交付物（主题与形状）、排除项、依赖、验收条件、当前状态、责任人 owner（现在负责收尾的那条会话，可接替） |
+| 工单 | 标识、项目、PRD 版本、PRD 引用（`prd_refs`，PRD 编号加 R/AC 条目编号，例如 `PRD-001#AC17`）、目标、交付物（主题与形状）、排除项、依赖、验收条件、当前状态、责任人 owner（现在负责收尾的那条会话，可接替） |
 | 执行尝试 | 标识、步骤、session、实际目录、模型配置、开始时间、最后活动、结束原因 |
 | 成果 | 文件或其他可验证对象的位置、版本或摘要校验信息、检查证据 |
 | 验收 | 对应成果版本、检查项、结论、理由、验收 session 与时间 |
@@ -179,6 +179,35 @@ session 状态和工单状态必须区分：会话运行结束不代表成果已
 
 协调会话自己的标识必须向宿主取（当前任务信息、工作区回执里的 session id）。**禁止从临时目录名、运行目录或任何路径猜一个字符串当会话标识**：猜出来的东西会进记录，但对应不到任何会话，比自报字符串更糟。
 
+### 派单上下文与 PRD 引用（0.13）
+
+派单上下文不再只靠协调会话手写现场段。工单先声明它依据 PRD 的哪些条目，派发工具再把条目原文、版本、关联工单摘要与最近一张已合并单的摘要自动装配进消息，让执行会话在第一次编辑之前少做定位与翻查。
+
+**a. 工单可选字段 `prd_refs` 与校验（`INVALID_PRD_REF`）。**
+
+- 字段名：`prd_refs`，工单上的可选字符串数组，0–50 条。
+- 每一条格式固定为 `PRD-<三位编号>#<R|AC><两位编号>`，例如 `PRD-001#AC17`、`PRD-013#R2`。
+- `create_ticket` 与 `revise_ticket` 接收并校验该字段。出现以下任一情形即报 `INVALID_PRD_REF`，一行不写（不建单、不改单、不落回执行）：①格式不符合上面的正则；②PRD 编号与这张单的 `prd_path` 不匹配（例如单的 `prd_path` 是 `PRD/PRD-013-工单机制的执行面.md`，引用却写成 `PRD-001#AC17`）；③同一张单里出现重复引用；④在该 `prd_path` 的当前文件里找不到对应条目（R 条目表的一行，或 AC 表的一行）。
+- `planned` 状态的单可以为空（念头可以先落库）；`dispatch_payload.py` 派发时要求非空，并逐条解析成功才允许输出。
+
+**b. `dispatch_payload.py` 自动装配与失败闸门（`PRD_REFS_MISSING` / `PRD_REF_NOT_FOUND`）。**
+
+- 在现有骨架段与手写现场段之外，自动装配三段内容，并在输出里明确标注为自动生成（不是协调会话手写）：①按 `prd_refs` 从 `prd_path` 当前文件逐字抽取各条目原文，并带 `prd_path` 与 PRD 版本行；②通过 `ticket_links` 关联的工单号与状态摘要（`blocked_by` / `related`）；③同一 `prd_path` 最近一张已合并单的 `submissions.summary` 一行（没有就省略，不编造）。
+- 现场段 `Why` / `How` / `What` / `最容易做歪的地方` 四节必须照旧由人写，并照旧过现有校验；自动段不能替代现场段，现场段也不能为空。
+- 失败形态：缺 `prd_refs`（空数组或未给）时非零退出，stdout 一个字节都不打印，stderr 点名 `PRD_REFS_MISSING`；任一引用解析不到（格式坏、编号与 `prd_path` 不匹配或条目在文件里找不到）时非零退出，stdout 一个字节都不打印，stderr 点名 `PRD_REF_NOT_FOUND` 并指出是哪一条。不许打印半条消息。
+
+**c. 骨架段的命令在任何项目根都能直接复制执行。**
+
+- 回执命令写成 `python {{WORKSPACE}}/tools/receipt_payload.py --ticket <单号>`，不再写相对工作区根的 `python tools/receipt_payload.py`。
+- `get_ticket` / `bind_session` 给出完整调用形态：`python -m task_center --db {{WORKSPACE}}/.data/task-center.sqlite3 <操作> --request-id <唯一编号> --input -`；执行会话在任意项目根复制即可运行，不必先 `cd` 到工作区。
+
+**d. 新增 `tools/start_ticket.py` 的需求（本轮只写需求，不实现）。**
+
+- 入口：`python {{WORKSPACE}}/tools/start_ticket.py --ticket <单号> --session-id <执行会话自取的 session id>`。
+- 一条命令完成四步：①核对工单存在，且当前尝试处于 `dispatching` 或 `running`；②未绑定时用 `bind_session` 把当前尝试绑到该 session（同一会话已绑时幂等返回，不重复写）；③在项目根创建 `.worktrees/<单号>` 与分支 `ticket/<单号>`（已存在就复用或明确报告，不重复建第二个工作树）；④打印当前 criteria、`prd_refs` 对应的条目原文与回执命令。
+- 失败时非零退出且不改工单状态，输出要写清做到哪一步（例如「已核对工单，未绑定」）。
+- 它不替代独立验收，也不改 `bind_session` 的既有语义。
+
 ## 10. 模型、Skills、MCP 和权限如何选择
 
 每个步骤使用明确的执行配置：职责、输入、输出、模型、所需 Skills、允许的工具、验收规则和停止条件。
@@ -220,6 +249,9 @@ session 状态和工单状态必须区分：会话运行结束不代表成果已
 
 | AC15 | 无人值守时回执的收件人是当前 owner，且派单器 `claim` 之后能把 owner 接替到一条活着的常驻会话：接替之后 `python tools/coordinator_state.py --ticket <单号>` 打印 `verdict: OWNER_ACTIVE`，新 owner 的 `record_notice` 落得下去；`answer_ticket` 的代答授权读 owner，与 `record_notice` 同一把尺 | 已验证 | 证据：`python tools/test_handover_owner.py` 10 项全绿（含副本库上「协调会话已归档」的完整现场：`claim` → 接替 → `get_ticket` 的 `owner_session_id` 指向活会话 → 新 owner 的 `record_notice` 成功）；`python -m unittest discover -s tests -p "test_answer_owner.py"` 6 项全绿（接替后新 owner 能代答、origin 被拒、执行会话仍 `SELF_ANSWER`）。反例：接替之后回执能补、问题仍谁都答不了（两把尺）；或为了认归档会话语再加一个白名单 |
 | AC16 | 「该不该接替」有前置判据，不是谁想接就能接：当前 owner 在宿主里还活着时拒绝（`OWNER_STILL_ACTIVE`）、目标会话已归档或查不到时拒绝（`TARGET_NOT_ALIVE`）、`done` 且已有合并记录或回执时拒绝（`NOTHING_TO_TAKE_OVER`，合并不认会话）、查不出宿主状态时退出 2（`UNKNOWN`）；每条都一行不写 | 已验证 | 证据：`python tools/test_handover_owner.py` 里四条拒绝用例与 `test_unknown_is_not_a_yes` 各断言退出码与 owner 未变。反例：让一个会话在 owner 还活着时把 owner 接到自己身上，两个会话都以为自己该写合并记录（AWK-103 的现场，靠 `ALREADY_MERGED` 才没写成两条） |
+| AC17 | 工单 `prd_refs` 校验可判：在副本库 `create_ticket` 传合法引用（如 `PRD-001#AC17`、且 `prd_path` 匹配）回显成功；传不存在的条目（如 `PRD-001#AC99`）、PRD 编号与 `prd_path` 不匹配、格式错误或重复引用时报 `INVALID_PRD_REF` 且一行不写 | 已验证 | 证据：AW-194（review `<session-id>` accept、合并 `0a6f32c43239`）新增 `tests/test_prd_refs.py` 11 项，全量测试 `tests/ 416 OK；tools/ 673 OK` 合计 1089 项，见 `tasks/closing-R-030.md` §2。反例：非法引用被收下，或拒绝时的错误码不是 `INVALID_PRD_REF` |
+| AC18 | `dispatch_payload.py` 自动装配与失败闸门可判：带 `prd_refs` 的单输出里含 PRD 版本行与条目原文、`ticket_links` 相关单摘要，且自动段标明是自动生成；空 `prd_refs` 或解析不到时非零退出、stdout 零字节、stderr 点名 `PRD_REFS_MISSING` 或 `PRD_REF_NOT_FOUND` | 已验证 | 证据：AW-195（review `<session-id>` accept、合并 `bcac56715758`）新增 `tools/test_dispatch_payload.py` 25 项，见 `tasks/closing-R-030.md` §2。反例：输出只有手写现场段没有自动段；或解析失败仍打印半条消息 |
+| AC19 | `tools/start_ticket.py` 可判：带合法 ticket 与 session-id 运行后，回执里的尝试已绑定该 session、`.worktrees/<单号>` 存在、criteria 与 `prd_refs` 条目已打印；重复运行幂等；工单/尝试状态不对时非零退出且状态不变 | 已验证 | 证据：AW-196（review `<session-id>` accept、合并 `a998997d7143`）新增 `tools/test_start_ticket.py` 10 项，见 `tasks/closing-R-030.md` §2。反例：脚本跳过 `bind_session` 仍返回 0，或重复运行建出第二个工作树 |
 
 AC01、AC03、AC10 尚未满足，不得据此宣称全流程可用。
 
@@ -270,6 +302,8 @@ AC01、AC03、AC10 尚未满足，不得据此宣称全流程可用。
 ## 变更记录
 
 | 版本 | 日期 | 变更 |
+| 0.14 | 2026-12-16 | 回填 AC17–AC19 状态与证据：AC17 / AC18 / AC19 由「待验证」改为「已验证」，证据分别引 AW-194（review `<session-id>`、合并 `0a6f32c43239`、`tests/test_prd_refs.py` 11 项 + 全量 1089 项）、AW-195（review `<session-id>`、合并 `bcac56715758`、`tools/test_dispatch_payload.py` 25 项）、AW-196（review `<session-id>`、合并 `a998997d7143`、`tools/test_start_ticket.py` 10 项）与 `tasks/closing-R-030.md` §2，保留原反例；仅此三行状态与证据、头部版本与本条记录变动，其余条文与 AC01–AC16 零改动 |
+| 0.13 | 2026-12-16 | 追加「派单上下文与 PRD 引用」（AW-193，依据 2026-12-16 派单机制诊断）：①`§7` 工单行补可选 `prd_refs`（`PRD-<三位编号>#<R|AC><两位编号>`，0–50 条，`create_ticket` / `revise_ticket` 校验，非法报 `INVALID_PRD_REF`）；②`§9` 末尾新增「派单上下文与 PRD 引用（0.13）」：`dispatch_payload.py` 自动装配 PRD 条目原文/版本/相关单摘要与最近已合并单摘要，缺引用或解析失败分别报 `PRD_REFS_MISSING` / `PRD_REF_NOT_FOUND` 且 stdout 零字节，骨架段命令改成绝对路径，并登记 `tools/start_ticket.py` 四步需求（本轮只写需求不实现）；③`§12` 表尾追加 AC17 / AC18 / AC19（待验证，各带反例）。`§1`–`§6`、`§8`、`§10`–`§15` 与 AC01–AC16 零改动 |
 | 0.12 | 2026-11-23 | 把「回执的收件人是谁、他不在时怎么办、谁有权收尾」定下来（AW-122）：①收件人只有一个定义——`tickets.owner_session_id`，两个只读工具打印的 `target_session_id` 都取它，origin 只作审计；②接替从「回执失败后的补救」改成「派单流程的一步」：`claim_ticket` 之后、发派单消息之前，派单器用 `tools/handover_owner.py` 把 owner 接到一条活着的常驻会话（工具先核「当前 owner 已不在、目标会话活着、这张单还有收尾动作可做、目标不是执行会话」，owner 还活着或目标已归档都拒绝），不新增宿主能力、不自动接替；③`answer_ticket` 的代答授权从 origin 改成 owner，与 `record_notice` 同一把尺（0.11 的表格漏了这一行，结果接替之后回执能补、问题谁都答不了）；④无人值守下不再要求 `wake_kind` 落在 `queued` / `already-active`，改成「`notices` 有一行写清去向」。新增 §9 的四条说明与 AC15 / AC16；§1–§8、§10–§15 与 AC01–AC14 零改动。`docs/protocol.md`、`docs/无人值守派单.md`、`AGENTS.md` 与代码同一工单同步 |
 | 0.11 | 2026-11-22 | 把「授权」与「审计」拆成两个字段（AW-114）：`attempts.coordinator_session_id` 只表示 origin（谁派的，历史事实，永不改写），新增 `tickets.owner_session_id` 表示 owner（现在谁负责收尾，`take_over_ticket` 可接替）。schema 顺延到 15：AW-106 先落地、已占用 14（`tickets.requester_session_id` 与 `notices.message_id`），14 → 15 才加 owner 并按当前尝试回填。`record_notice` 的授权与投递目标、合并的闭环判定读 owner；执行会话自己那次没送到的回执走 `report_notice_failure`（只落 `failed`，没有 `status` 字段所以造不出 `sent`）。起因是 AW-106：`done` + `accept` + `notices` 0 + `merges` 0，派发它的协调会话被宿主归档，`NOT_COORDINATOR` 与 `NO_NOTICE` 合起来把这张单锁死。新增 §9 子节「回执授权：写 owner，不写 origin」、§7 的一段说明与 AC13 / AC14；§1–§6、§8、§10–§15 与 AC01–AC12 零改动（原 §9 其余内容一字未改）。`docs/protocol.md` 与代码归 AW-114，同一工单同步 |
 | --- | --- | --- |

@@ -47,6 +47,7 @@ import idle_watch
 import invariants
 import next_action
 import notice_payload
+import patrol_prerun
 import session_roster
 import wait_audit
 
@@ -62,6 +63,8 @@ TOOLS = (
     # AW-159：不变量自检也是只读工具，它最不能容忍的就是「给相对路径就 traceback」——
     # 自检跑不起来的时候，被检查的库里本来就有可疑行。
     ("invariants", invariants),
+    # AW-187：巡检 pre-run 预检也是只读工具，相对 --db 必须能打开。
+    ("patrol_prerun", patrol_prerun),
 )
 
 # 返回 `(conn, how)` 的那一类。形状不同，断言也不同：见模块说明。

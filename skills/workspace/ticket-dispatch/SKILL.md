@@ -26,6 +26,14 @@ python -m task_center --db <绝对路径> <操作> --request-id <唯一编号> -
 
 `--request-id` 是**幂等键**：同编号同参数重试返回原回执；同编号不同参数返回 `REQUEST_CONFLICT`。网络抖动、超时、看不懂结果时的正确动作都是「用同一个编号再发一次」，不是换新编号重做。
 
+**执行会话开工用一条命令收敛过程动作**（PRD-001 v0.13 §9d / AC19）：
+
+```bash
+python {{WORKSPACE}}/tools/start_ticket.py --ticket <单号> --session-id <执行会话自取的 session id>
+```
+
+`--session-id` 必须由执行会话从宿主自取（`cindy_helper` 的 `call_tool` 调 `get_current_session_id`），原样传入，不拼、不缩写；`--db` 可选，默认找到主检出那份库。它按顺序做四步并写清做到哪一步：①只读核对工单存在、当前尝试存在且工单/尝试都在 `dispatching` / `running`（状态不对非零退出且不改库；已绑别的会话报冲突）；②未绑定时调 `bind_session`（同一 session 已绑则幂等跳过，不重复写）；③在项目根建或复用 `.worktrees/<单号>` 与 `ticket/<单号>` 分支（基于 master，冲突非零退出、非 git 项目打印 `non_git` 并跳过）；④打印当前 criteria（id + text）、`prd_refs` 条目原文与回执命令 `python {{WORKSPACE}}/tools/receipt_payload.py --ticket <单号>`。失败非零退出且写清做到哪一步（如「已核对工单，未绑定」）；重复运行幂等，不重复绑定、不建第二个工作树。除 `bind_session` 本身外不做库写入，不改 `task_center` 既有语义。
+
 ## 二、每一步的必填字段
 
 | 操作 | 字段 |
@@ -39,11 +47,12 @@ python -m task_center --db <绝对路径> <操作> --request-id <唯一编号> -
 
 **派发执行会话时必须显式指定模型，不再依赖继承。** `send_to_session` 的 create 模式（不传 `target_session_id`）里显式传 `model: "deepseek/deepseek-v4.1-flash"` 与 `effort: "high"`；这两个参数只在 create 模式生效，jump 模式（带 `target_session_id` 投递）忽略，不改既有会话。旧的「派发不指定模型、一律继承当前会话模型」口径作废：协调会话现在常驻 k3，它的模型会随讨论阶段变化，继承会把 k3 带进执行会话，而执行会话要的是稳定、便宜、跑出过基线的 flash。模型 id 先用 `list_available_models` 核对（本机经 `xd` provider 提供的精确 id 就是这个），与 provider / Agent 不匹配时创建前就失败，不会静默降级。这一段只定执行会话用哪个模型，派发顺序一字不变（claim → 创建会话 → bind_session → submit_result → review_result）。
 
-### 派单消息由命令生成骨架、由人写现场
+### 派单消息由命令生成骨架与自动段、由人写现场
 
-claim 之后跑 `python tools/dispatch_payload.py --ticket <单号> --context <现场段文件>`。输出分两段，**整条消息不交给机器**：库里只有标题、交付物、判据，生成不出这一单的现场；把整条交给机器，等于把执行会话的上下文抽干。
+claim 之后跑 `python {{WORKSPACE}}/tools/dispatch_payload.py --ticket <单号> --context <现场段文件>`。输出分三段（骨架段 + 自动生成段 + 现场段），**整条消息不交给机器**：库里只有标题、交付物、判据，生成不出这一单的现场；把整条交给机器，等于把执行会话的上下文抽干。
 
-- **骨架段（机器写）**：工单与项目根 / 协调会话 id（`tickets.owner_session_id`）/ 开工第一步 / 开工方式（git 或 non_git）/ 回执怎么发。别手写、也别改输出里的值——这五行以前散在三处散文模板里，抄漏一行当场没有反应，事后查 `notices` 才发现（NC-007：派单消息只剩一句「做完回我一声」，执行会话 158 次工具调用里 `send_to_session` 出现 0 次）。
+- **骨架段（机器写）**：工单与项目根 / 协调会话 id（`tickets.owner_session_id`）/ 开工第一步 / 开工方式（git 或 non_git）/ 回执怎么发。别手写、也别改输出里的值——这五行以前散在三处散文模板里，抄漏一行当场没有反应，事后查 `notices` 才发现（NC-007：派单消息只剩一句「做完回我一声」，执行会话 158 次工具调用里 `send_to_session` 出现 0 次）。执行会话拿到自取的 session id 后用 `python {{WORKSPACE}}/tools/start_ticket.py --ticket <单号> --session-id <自取>` 开工：一条命令完成只读核对（状态/冲突，不改库）→ `bind_session`（同会话已绑幂等跳过）→ 建或复用 `.worktrees/<单号>` 与 `ticket/<单号>`（冲突非零、非 git 打印 `non_git`）→ 打印 criteria、`prd_refs` 条目原文与回执命令 `python {{WORKSPACE}}/tools/receipt_payload.py --ticket <单号>`；失败非零并写清做到哪一步。
+- **自动生成段（机器装配）**：标明「自动生成：PRD 引用与相关单」，含 `prd_refs` 的 PRD 版本行与条目原文、`ticket_links` 的相关单 / 最近已合并单摘要；`prd_refs` 为空或解析不到时工具非零退出、stdout 零字节，stderr 点名 `PRD_REFS_MISSING` 或 `PRD_REF_NOT_FOUND`。别手写这一段。
 - **现场段（人写）**：黄金圈 **Why**（这一单为什么这么做，1–2 句，必须能改变执行中的判断）/ **How**（已定的路径与不许重新决定的事）/ **What**（交付物）+ **最容易做歪的地方**（派单前三条质询的落点），写在文件里用 `--context` 传，工具原样接在分隔线后面，一个字不改。
 
 **工单的 Why 在派单时定格**：之后意图演化走 `revise_ticket` 或 `steer`，执行会话不追新版。
@@ -61,15 +70,15 @@ claim 之后跑 `python tools/dispatch_payload.py --ticket <单号> --context <�
 3. **投递成功 ≠ 已开始执行**。状态是 `dispatching` 就还是没开始；要等绑定。
 4. **这张单牵扯到的会话链接**：`get_ticket` 回执里的 `sessions` 给出请求方 / 协调 / 执行 / 验收 / 回执收件人五项，每项带 `session_url`（`cindy://session/<id>?device=<deviceId>`）。派发与验收的消息里带上这几条，接收方不用你手抄 session id；`stale` 为 true 的注明是旧会话，`device` 为 null 时链接不带 device 参数，不自行补。口径见 `docs/protocol.md` 的「一张单牵扯到哪些会话、哪条消息」。
 
-**收尾方向的回执只有一条。** 执行会话交回成果时只发一条：工单号 + 状态 + 提交 sha 或 review_id，正文里不写 `wake_kind`，也不再为它另发一条消息——那个值只出现在 `send_to_session` 的发送回执里，一条消息写不出自己这一条的结果，所以这条消息本就不承担报送原值的职责。**这条消息的参数不用自己找：`python tools/receipt_payload.py --ticket <单号>` 直接打印 `send_to_session` 的完整 args（`message` + `target_session_id`）。** `send_to_session` 在工具列表里可能搜不到这个名字（按名字搜会返回空或 `UNKNOWN_TOOL`），经 `cindy_helper` 的 `call_tool` 调即可；`target_session_id` 不能省——省了就是新建任务。那张单的尝试上没有 `coordinator_session_id` 时这条命令会非零退出、一个 args 都不打印，那是「没有可发的收件人」，不是可以绕过去的提示。协调会话收到后 `record_notice` 落库，`wake_kind` 填 `unknown`（只校验形状、不按白名单收），并在 `detail` 里写明「本次 `wake_kind` 未取到，`unknown` 是占位」——这一列留不下「这是推定」的标记，不写 `detail` 就分不出库里的值是事实还是推定。
+**收尾方向的回执只有一条。** 执行会话交回成果时只发一条：工单号 + 状态 + 提交 sha 或 review_id，正文里不写 `wake_kind`，也不再为它另发一条消息——那个值只出现在 `send_to_session` 的发送回执里，一条消息写不出自己这一条的结果，所以这条消息本就不承担报送原值的职责。**这条消息的参数不用自己找：`python {{WORKSPACE}}/tools/receipt_payload.py --ticket <单号>` 直接打印 `send_to_session` 的完整 args（`message` + `target_session_id`）。** `send_to_session` 在工具列表里可能搜不到这个名字（按名字搜会返回空或 `UNKNOWN_TOOL`），经 `cindy_helper` 的 `call_tool` 调即可；`target_session_id` 不能省——省了就是新建任务。首次直调 `cindy_mcp_call_tool` 的某个 `(server, tool)` 前，先用 `cindy_mcp_list_tools({server, tool})` 精确看 schema（只列 server 不算）；查 `cindy_helper` 内层工具 schema 用 `cindy_mcp_call_tool({server:"cindy_helper", tool:"list_tools", args:{name:"<工具名>"}})`，被「Tool call did not run…」拒是首次未披露的披露门、原样重发即执行，不是参数错；`send_to_session` 的 `project_path` 取 Cindy 宿主 `list_projects`，不是 `task_center list_projects`，详见 `docs/cindy-host-tools.md`。那张单的尝试上没有 `coordinator_session_id` 时这条命令会非零退出、一个 args 都不打印，那是「没有可发的收件人」，不是可以绕过去的提示。协调会话收到后 `record_notice` 落库，`wake_kind` 填 `unknown`（只校验形状、不按白名单收），并在 `detail` 里写明「本次 `wake_kind` 未取到，`unknown` 是占位」——这一列留不下「这是推定」的标记，不写 `detail` 就分不出库里的值是事实还是推定。
 
-**收件人是当前 owner，不是「谁派的」。** `python tools/receipt_payload.py` 打印的 `target_session_id` 取 `tickets.owner_session_id`（现在负责收尾的那条会话），`attempts.coordinator_session_id` 只作 origin 审计。无人值守时派单器 `claim` 之后要先把它接到一条活着的常驻会话（`python tools/handover_owner.py --ticket <单号> --to <会话 id> --reason <一句>`），别让回执天生就没有收件人。
+**收件人是当前 owner，不是「谁派的」。** `python {{WORKSPACE}}/tools/receipt_payload.py --ticket <单号>` 打印的 `target_session_id` 取 `tickets.owner_session_id`（现在负责收尾的那条会话），`attempts.coordinator_session_id` 只作 origin 审计。无人值守时派单器 `claim` 之后要先把它接到一条活着的常驻会话（`python tools/handover_owner.py --ticket <单号> --to <会话 id> --reason <一句>`），别让回执天生就没有收件人。
 
 **送达不看投递回执，查一次会话列表。** 协调会话收到回执后跑 `cindy_helper` 的 `list_sessions`（按 `workdir`），确认列表里没有多出标题就是这份回执正文的新任务——没有多出新任务即算送达。`queued` / `resumed` / `already-active` 都只表示消息进了原会话、没有操作后果，唯一有后果的是宿主把回执当成新建任务，而它在会话列表里看得见；查见多出的那条就停掉（`stop_session_turn`，必要时 `archive_sessions`），再带 `target_session_id` 重发。**无人值守时这条换成可判的替代：** 那时没有活着的会话可以核列表、可以插话，「`wake_kind` 必须是 `queued` / `already-active`」「`delivery=steered`」都做不到——要求的是「`notices` 里有一行写清去向」：发得出去就一条 `sent`，发不出去就 `report_notice_failure` 落 `failed` 并写清目标已归档（宿主原话照抄），推进交给下一轮 `next_action`。
 
 **终态只落库不唤醒。** `done` / `rework` 只落库不唤醒，不为通知再发消息；唤醒只留给 `created` 误建、`blocked`、`ask_ticket` 三种。三份文档说的是同一套做法，完整口径以 `docs/protocol.md` 的「回信落库：一张单最多一条 `sent`，没过回执的单合不进去」一节为准。
 
-**dispatch 完就结束本轮，禁止轮内 sleep 等下游。** 派完就交回这一轮，**唯一续跑点是回执到达时起的新一轮**；回执没到时**由 `python tools/wait_audit.py` 报出**，协调会话**不得在轮内 sleep，也不得 sleep 一阵再查一次库**。为什么会踩进轮内 sleep：终态只落库不唤醒，评审会话那条回执是礼貌不是保证，`send_to_session` 又是入队语义（还可能被宿主当成新任务误建），于是「等回执」在本轮里没有任何可观测的信号——一急就写成 `sleep` 加查库（实测同一条会话日志 31 次，最长 1800 秒）。而轮内 sleep 把一条活轮押在「回执一定会到」上：睡的时候不能纠错、不能响应排队消息。所以等下游的结论只从两处来：下一轮到达的回执，或一次只读巡检 `python tools/wait_audit.py`（五类：等在验收超 4 小时没 review 行、待在验收且提交超过 20 分钟而 `notices` 一行都没有（S3 的分钟级前哨，20 = 巡检 10 分钟 × 2）、`done` 但 `notices` 为空、`done` 但 `merges` 无行、`running` 但执行会话 10 分钟没活动；阈值出处 `PRD-010` §4.3 S3a / S3 / S4；有命中退出 1、库有问题退出 2）。
+**dispatch 完就结束本轮，禁止轮内 sleep 等下游。** 派完就交回这一轮，**唯一续跑点是回执到达时起的新一轮**；回执没到时**由 `python tools/wait_audit.py` 报出**，协调会话**不得在轮内 sleep，也不得 sleep 一阵再查一次库**。为什么会踩进轮内 sleep：终态只落库不唤醒，评审会话那条回执是礼貌不是保证，`send_to_session` 又是入队语义（还可能被宿主当成新任务误建），于是「等回执」在本轮里没有任何可观测的信号——一急就写成 `sleep` 加查库（实测同一条会话日志 31 次，最长 1800 秒）。而轮内 sleep 把一条活轮押在「回执一定会到」上：睡的时候不能纠错、不能响应排队消息。所以等下游的结论只从两处来：下一轮到达的回执，或一次只读巡检 `python tools/wait_audit.py`（六类：等在验收超 4 小时没 review 行、待在验收且提交超过 20 分钟而 `notices` 一行都没有（S3 的分钟级前哨，20 = 巡检 10 分钟 × 2）、`done` 但 `notices` 为空、`done` 但 `merges` 无行、`running` 但执行会话 10 分钟没活动、`running` 且那一轮 turn 挂着超过 6 小时（后者单独一档、单独计数：计时看 `active_turn_started_at`，turn 在跑时 `last_activity_at` 不更新）；前三个阈值出处 `PRD-010` §4.3 S3a / S3 / S4，6 小时那一档的出处是 AW-172 的判据、不是面板信号；有命中退出 1、库有问题退出 2）。
 
 ## 派发前的深度质询（功能类工单必做）
 

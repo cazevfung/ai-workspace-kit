@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""`tools/wait_audit.py` 的用例：五类各造一条命中 + 一条不命中，再验退出码。
+"""`tools/wait_audit.py` 的用例：六类各造一条命中 + 一条不命中，再验退出码。
 
 为什么要固定时间戳：这个工具唯一的产出是「等了多久 / 停了多久」，拿 now() 造数据
 就等于把用例和实现绑在一起，跑两次结果还不一样。所以 `scan()` 的用例先钉一个 `NOW`，
@@ -36,6 +36,11 @@ NOW = datetime.datetime(2026, 11, 22, 12, 0, tzinfo=datetime.timezone.utc)
 
 def iso(minutes_ago: float, now: datetime.datetime = NOW) -> str:
     return (now - datetime.timedelta(minutes=minutes_ago)).isoformat()
+
+
+def ms(minutes_ago: float, now: datetime.datetime = NOW) -> int:
+    """会话库现场的时间形状：毫秒整数。夹具必须用它，否则测的是一种库里不存在的形状。"""
+    return int((now - datetime.timedelta(minutes=minutes_ago)).timestamp() * 1000)
 
 
 def create_ticket_db(path: Path) -> sqlite3.Connection:
@@ -108,12 +113,15 @@ def add_review(conn, submission_id, review_id="review-1"):
     )
 
 
-def add_session(conn, session_id, minutes_ago=None, turn_active=False, title="会话"):
-    started = iso(minutes_ago or 0) if turn_active else None
+def add_session(conn, session_id, minutes_ago=None, turn_active=False, title="会话",
+                as_iso=False):
+    """造一条会话行。默认写毫秒整数（真实会话库的形状），`as_iso=True` 走旧形状。"""
+    clock = iso if as_iso else ms
+    started = clock(minutes_ago or 0) if turn_active else None
     conn.execute(
         "INSERT INTO sessions (id, title, last_activity_at, active_turn_started_at,"
         " last_turn_ended_at) VALUES (?,?,?,?,?)",
-        (session_id, title, None if minutes_ago is None else iso(minutes_ago),
+        (session_id, title, None if minutes_ago is None else clock(minutes_ago),
          started, None),
     )
 
@@ -300,6 +308,88 @@ class RunningIdleTest(TempDbCase):
         self.assertNotIn(wait_audit.RUNNING_IDLE, self.kinds(result))
 
 
+class TurnStuckTest(TempDbCase):
+    """turn 挂着的 6 小时：单独一档、单独计数，与 10 分钟那条不合并。
+
+    两个场鄱各一次：挂了 7 小时要报，正在跑 2 小时不报（`last_activity_at` 在 turn
+    在跑时不更新，拿它算就会把正常长构建误报）。
+    """
+
+    def test_hit_when_turn_stuck_over_six_hours(self):
+        add_ticket(self.ticket, "AW-940", "running")
+        add_attempt(self.ticket, "AW-940", "a-940", state="running",
+                    session_id="sess-940")
+        add_session(self.sessions, "sess-940", minutes_ago=7 * 60, turn_active=True)
+        result = self.run_scan()
+        self.assertEqual(self.kinds(result), [wait_audit.RUNNING_TURN_STUCK])
+        hit = result["hits"][0]
+        self.assertEqual(hit["ticket_id"], "AW-940")
+        self.assertEqual(hit["attempt_id"], "a-940")
+        self.assertEqual(hit["session_id"], "sess-940")
+        self.assertEqual(hit["hours"], 7.0)
+        self.assertIn("turn 挂着", hit["detail"])
+        # 单独计数：不得落进 RUNNING_IDLE，否则读的人分不清两档。
+        self.assertEqual(result["summary"][wait_audit.RUNNING_TURN_STUCK], 1)
+        self.assertEqual(result["summary"][wait_audit.RUNNING_IDLE], 0)
+        # 人读行里按小时显示，不落到 "-"。
+        self.assertIn("7.0h", wait_audit.human_line(hit))
+        self.assertIn("running turn 挂着 1 条", wait_audit.summary_line(result))
+
+    def test_not_hit_when_turn_running_two_hours(self):
+        add_ticket(self.ticket, "AW-941", "running")
+        add_attempt(self.ticket, "AW-941", "a-941", state="running",
+                    session_id="sess-941")
+        add_session(self.sessions, "sess-941", minutes_ago=2 * 60, turn_active=True)
+        result = self.run_scan()
+        self.assertEqual(result["hits"], [])
+        self.assertEqual(result["summary"][wait_audit.RUNNING_TURN_STUCK], 0)
+        reasons = [item["reason"] for item in result["ignored"]]
+        self.assertIn("turn_active", reasons)
+
+    def test_hit_when_turn_stuck_with_iso_timestamps(self):
+        """ISO 字符串那种形状也要认（旧夹具与嵌入式调用方用的是它）。"""
+        add_ticket(self.ticket, "AW-942", "running")
+        add_attempt(self.ticket, "AW-942", "a-942", state="running",
+                    session_id="sess-942")
+        add_session(self.sessions, "sess-942", minutes_ago=9 * 60,
+                    turn_active=True, as_iso=True)
+        result = self.run_scan()
+        self.assertEqual(self.kinds(result), [wait_audit.RUNNING_TURN_STUCK])
+        self.assertEqual(result["hits"][0]["hours"], 9.0)
+
+
+class ParseTimeTest(unittest.TestCase):
+    """库里两套时间形状都要解得开：毫秒 / 秒的 epoch 数字与 ISO 字符串。
+
+    只认 ISO 那一版在真实会话库上一条也不会命中（现场 2775 行全是毫秒整数），
+    所以这些东西有专门的用例，不靠会话用例间接覆盖。
+    """
+
+    def test_millis_int(self):
+        parsed = wait_audit.parse_time(1795624794126)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.year, 2026)
+        self.assertEqual(parsed.tzinfo, datetime.timezone.utc)
+
+    def test_millis_string(self):
+        self.assertEqual(wait_audit.parse_time("1795624794126"),
+                         wait_audit.parse_time(1795624794126))
+
+    def test_seconds_are_promoted_to_millis(self):
+        self.assertEqual(
+            wait_audit.parse_time(1795624794),
+            wait_audit.parse_time("2026-11-25T16:39:54+00:00").replace(microsecond=0),
+        )
+
+    def test_iso_and_empty(self):
+        self.assertIsNotNone(wait_audit.parse_time("2026-11-22T12:00:00+00:00"))
+        self.assertIsNotNone(wait_audit.parse_time("2026-11-22T12:00:00Z"))
+        self.assertIsNone(wait_audit.parse_time(None))
+        self.assertIsNone(wait_audit.parse_time(""))
+        self.assertIsNone(wait_audit.parse_time(0))
+        self.assertIsNone(wait_audit.parse_time("不是时间"))
+
+
 def run_main(argv):
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -308,7 +398,7 @@ def run_main(argv):
 
 
 class EntryPointTest(TempDbCase):
-    """退出码与输出形状：末行固定五类合计，缺库必须是 2 而不是 0。"""
+    """退出码与输出形状：末行固定六类合计，缺库必须是 2 而不是 0。"""
 
     def test_exit_zero_and_summary_line_when_empty(self):
         code, out, err = run_main([
@@ -392,6 +482,8 @@ class ThresholdTest(unittest.TestCase):
         self.assertEqual(wait_audit.AWAITING_REVIEW_HOURS, 4.0)
         self.assertEqual(wait_audit.SESSION_IDLE_MINUTES, 10.0)
         self.assertEqual(wait_audit.AWAITING_REVIEW_NO_NOTICE_MINUTES, 20.0)
+        # 6 小时那一档的出处是工单判据，不是 PRD-010 的面板信号；值仍只能在这一处写。
+        self.assertEqual(wait_audit.TURN_STUCK_HOURS, 6.0)
 
     def test_module_source_cites_prd_for_each_threshold(self):
         source = Path(wait_audit.__file__).read_text(encoding="utf-8")
@@ -401,6 +493,12 @@ class ThresholdTest(unittest.TestCase):
             index = source.index(constant)
             window = source[max(0, index - 260):index]
             self.assertIn("PRD-010", window, f"{constant} 旁边要写出处")
+        # 6 小时那档的出处不是 PRD-010，而是这一单的判据；写错成 PRD-001 那种查不到的
+        # 出处要当场红。
+        stuck = source.index("TURN_STUCK_HOURS")
+        stuck_window = source[max(0, stuck - 300):stuck]
+        self.assertIn("AW-172", stuck_window, "TURN_STUCK_HOURS 旁边要写出处")
+        self.assertNotIn("PRD-001", source)
         # 没有出处的阈值不允许出现：这两个数是 PRD-010 里没有的口径。
         self.assertNotIn("5.0", source)
         self.assertNotIn("15.0", source)

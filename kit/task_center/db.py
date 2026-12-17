@@ -41,7 +41,7 @@ CREATE TABLE tickets(
  revision INTEGER NOT NULL, criteria_version INTEGER NOT NULL DEFAULT 1,
  state TEXT NOT NULL, current_attempt TEXT, created_at TEXT NOT NULL,
  batch_id TEXT REFERENCES batches(id),
- owner_session_id TEXT, requester_session_id TEXT);
+ owner_session_id TEXT, requester_session_id TEXT, prd_refs TEXT);
 CREATE TABLE attempts(
  id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL REFERENCES tickets(id), revision INTEGER NOT NULL,
  criteria_version INTEGER NOT NULL DEFAULT 1,
@@ -172,8 +172,12 @@ REQUIRED_TABLES = {"projects", "batches", "tickets", "attempts", "submissions", 
 # them with `auto_merge` would turn a fact nobody recorded into one. The ticket originally called
 # this step 14 -> 15, but 15 had already been taken by AW-114, so it lands as 15 -> 16.
 #
-# Only the 3 -> 4 -> 5 -> … -> 14 -> 15 -> 16 upgrades have known paths; everything else is rejected loudly.
-SCHEMA_VERSION = 16
+# Version 17 adds tickets.prd_refs (PRD-001 v0.13 §9a / AC17): a nullable JSON text array of
+# PRD references such as PRD-001#AC17. Existing rows keep NULL -- no reference is invented for
+# a ticket written before the field existed; get_ticket normalises NULL to [] on read.
+#
+# Only the 3 -> 4 -> 5 -> … -> 14 -> 15 -> 16 -> 17 upgrades have known paths; everything else is rejected loudly.
+SCHEMA_VERSION = 17
 
 # 冻结形状的起点：v3 的 tickets / attempts 列。后面每一级的冻结形状都从这两个集合长出来，
 # 而不是从 REQUIRED_COLUMNS 做减法——后者会把「以后新增的列」自动算进旧版本应该有的形状里，
@@ -196,17 +200,18 @@ MERGES_BEFORE_SOURCE = {"id", "ticket_id", "commit_sha", "target_branch", "tests
 MERGES_BEFORE_REVIEWED_SHA = MERGES_BEFORE_SOURCE - {"reviewed_sha"}
 # 16 加的四列（顺序即后补的顺序）。
 MERGE_BACKFILL_COLUMNS = ("source", "verified_by", "verified_at", "note")
+MERGES_WITH_BACKFILL = MERGES_BEFORE_SOURCE | set(MERGE_BACKFILL_COLUMNS)
 
 REQUIRED_COLUMNS = {
     "projects": {"id", "name", "root", "next_number"},
     "batches": {"id", "project_id", "resource_key", "owner_session_id", "planned_at", "closed_at"},
     "tickets": V3_TICKET_COLUMNS | {"criteria_version", "batch_id", "owner_session_id",
-                                    "requester_session_id"},
+                                    "requester_session_id", "prd_refs"},
     "attempts": V3_ATTEMPT_COLUMNS | {"coordinator_session_id", "coordinator_workdir", "criteria_version",
                                    "batch_key"},
     "submissions": {"id", "attempt_id", "summary", "artifacts", "evidence", "risks", "created_at", "head_sha",
                     "base_sha", "conflict_preview"},
-    "merges": MERGES_BEFORE_SOURCE | {"source", "verified_by", "verified_at", "note"},
+    "merges": MERGES_BEFORE_SOURCE | set(MERGE_BACKFILL_COLUMNS),
     "questions": {"id", "ticket_id", "attempt_id", "question", "options", "state", "asked_at"},
     "answers": {"id", "question_id", "answer", "answered_by", "answered_by_session_id", "created_at"},
     "notices": NOTICES_BEFORE_MESSAGE_ID | {"message_id"},
@@ -306,6 +311,11 @@ V15_REQUIRED_TABLES = V14_REQUIRED_TABLES
 V15_TICKET_COLUMNS = V14_TICKET_COLUMNS | {"owner_session_id"}
 V15_REQUIRED_COLUMNS = {**V14_REQUIRED_COLUMNS, "tickets": V15_TICKET_COLUMNS,
                         "merges": MERGES_BEFORE_SOURCE}
+
+# v16 有 16 加的 `merges` 四列，但还没有 `tickets.prd_refs`——17 要加的正是那一列。
+V16_REQUIRED_TABLES = V15_REQUIRED_TABLES
+V16_REQUIRED_COLUMNS = {**V15_REQUIRED_COLUMNS, "tickets": V15_TICKET_COLUMNS,
+                        "merges": MERGES_WITH_BACKFILL}
 
 
 def column_names(conn, table):
@@ -551,6 +561,16 @@ MIGRATIONS = {
             any(column in column_names(conn, "merges") for column in MERGE_BACKFILL_COLUMNS)
             and not all(column in column_names(conn, "merges") for column in MERGE_BACKFILL_COLUMNS)),
         "already_applied_message": "Database claims version 15 but only some of merges.source / verified_by / verified_at / note exist; inspect it, do not migrate",
+    },
+    16: {
+        "tables": V16_REQUIRED_TABLES,
+        "columns": V16_REQUIRED_COLUMNS,
+        "statements": [
+            # 存量行留 NULL=「那时没有这一项」：给旧工单编造 PRD 引用等于伪造需求依据。
+            "ALTER TABLE tickets ADD COLUMN prd_refs TEXT",
+        ],
+        "already_applied": lambda conn: "prd_refs" in column_names(conn, "tickets"),
+        "already_applied_message": "Database claims version 16 but already has tickets.prd_refs; inspect it, do not migrate",
     },
 }
 

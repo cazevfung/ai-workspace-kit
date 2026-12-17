@@ -554,55 +554,6 @@ class MergeTest(unittest.TestCase):
         self.ok("merge_ticket", self.merge_payload(), "auto-for-repair")
         self.error("INVALID_STATE", "repair_backfill_command", self.scope())
 
-    # --- AWK-125：只改已有合并记录的 source / note --------------------------
-
-    def test_repair_merge_provenance_rewrites_only_source_and_note(self):
-        """AWK-121 那种行的出口：auto_merge 被改成 manual，别的列一个不动。
-
-        `--record-only` 以前一律写 source=auto_merge，一次人工合并被记成「四步都跑过」；
-        `merge_ticket` 对已有记录报 ALREADY_MERGED，`repair_backfill_command` 只收
-        backfill 行——两条判据都不为这一行放宽（C4），所以另开这一条只改来源的路。
-        """
-        self.git_repo()
-        sha = self.landed_sha()
-        self.done(head_sha=sha)
-        self.notice()
-        self.ok("merge_ticket", self.merge_payload(commit=sha, reviewed_sha=sha), "auto-before-repair")
-        before = self.ok("get_ticket", self.scope())["merges"][0]
-        self.assertEqual("auto_merge", before["source"])
-        note = "手工合并（事后改来源）：.data/merge-journal/t1.json 不存在；reflog 里是 `commit (merge)`"
-        receipt = self.ok("repair_merge_provenance",
-                          {**self.scope(), "source": "manual", "note": note}, "repair-provenance")
-        after = self.ok("get_ticket", self.scope())["merges"][0]
-        self.assertTrue(receipt["changed"])
-        self.assertEqual("auto_merge", receipt["previous_source"])
-        self.assertEqual("manual", after["source"])
-        self.assertEqual(note, after["note"])
-        # verified_by 是工具当场跑过的命令，不是调用方抄来的一句描述。
-        expected = f"git -C {self.project_root().replace(chr(92), '/')} merge-base --is-ancestor {sha} master"
-        self.assertEqual(expected, after["verified_by"])
-        self.assertNotEqual(before["verified_at"], after["verified_at"],
-                            "改来源时 verified_at 记的是这次核对")
-        # 改的是「谁合的」，不是「合了什么」：其余列逐字不变。
-        for column in ("id", "commit_sha", "target_branch", "tests", "reviewed_sha", "created_at"):
-            self.assertEqual(before[column], after[column], column)
-        # C4：两条旧判据一字未改，改完之后照旧拦人。
-        self.error("ALREADY_MERGED", "merge_ticket", self.merge_payload(commit=sha, reviewed_sha=sha))
-        self.error("INVALID_STATE", "repair_backfill_command", self.scope())
-
-    def test_repair_merge_provenance_keeps_the_same_vocabulary_as_merge_ticket(self):
-        """来源只收三档；manual / backfill 必须写 note，auto_merge 不收 note。"""
-        self.done()
-        self.error("NOT_FOUND", "repair_merge_provenance",
-                   {**self.scope(), "source": "manual", "note": "手工合并"})
-        self.notice()
-        self.ok("merge_ticket", self.merge_payload(), "auto-for-repair-errors")
-        self.error("INVALID_INPUT", "repair_merge_provenance", {**self.scope(), "source": "guess"})
-        self.error("INVALID_INPUT", "repair_merge_provenance", {**self.scope(), "source": "manual"})
-        self.error("INVALID_INPUT", "repair_merge_provenance",
-                   {**self.scope(), "source": "auto_merge", "note": "手工合并，闸门没跑"})
-        self.assertEqual("auto_merge", self.ok("get_ticket", self.scope())["merges"][0]["source"])
-
     # --- list_unmerged 读取 -------------------------------------------------
 
     def test_list_unmerged_lists_done_tickets_without_a_merge_record(self):

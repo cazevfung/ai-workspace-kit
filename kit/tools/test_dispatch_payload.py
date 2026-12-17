@@ -46,6 +46,26 @@ ATTEMPT = "bb3d335c-03c5-4000-8f50-c78f91eeba51"
 
 SKELETON_LABELS = ("工单：", "协调会话 id：", "开工第一步：", "开工方式：", "回执怎么发：")
 SEPARATOR = "--- 现场段（派单人写的，不是库里的字段） ---"
+AUTO_SEPARATOR = "--- 自动生成：PRD 引用与相关单（不是协调会话手写） ---"
+PRD_PATH = "PRD/PRD-001-Cindy会话工作体系.md"
+
+PRD_CONTENT = """# PRD-001：测试用需求文档
+
+- 状态：测试
+版本：0.13
+日期：2026-12-16
+
+## 12. 验收标准
+
+| AC17 | 工单 `prd_refs` 校验可判 | 待验证 | 反例：非法引用被收下 |
+| AC18 | 自动装配与失败闸门可判 | 待验证 | 反例：解析失败仍打印半条消息 |
+
+### R01 某项需求
+这是 R01 的正文第一行。
+这是 R01 的正文第二行。
+
+正文里顺带提到 PRD-001#AC99 不算定义行。
+"""
 
 GOOD_CONTEXT = """# AW-111 派单现场
 
@@ -72,7 +92,11 @@ def create_db(path):
             id TEXT PRIMARY KEY, project_id TEXT, title TEXT, deliverable TEXT,
             prd_path TEXT, prd_sha256 TEXT, criteria TEXT, revision INTEGER,
             criteria_version INTEGER, state TEXT, current_attempt TEXT,
-            created_at TEXT, batch_id TEXT, owner_session_id TEXT
+            created_at TEXT, batch_id TEXT, owner_session_id TEXT, prd_refs TEXT
+        );
+        CREATE TABLE ticket_links (
+            from_ticket TEXT, kind TEXT, to_ticket TEXT, created_at TEXT,
+            PRIMARY KEY (from_ticket, kind, to_ticket)
         );
         CREATE TABLE attempts (
             id TEXT PRIMARY KEY, ticket_id TEXT, revision INTEGER, prd_path TEXT,
@@ -106,6 +130,9 @@ class Fixture(unittest.TestCase):
         self.db_path = self.root / "task-center.sqlite3"
         self.project_root = self.root / "project"
         self.project_root.mkdir()
+        prd_file = self.project_root / PRD_PATH
+        prd_file.parent.mkdir(parents=True)
+        prd_file.write_text(PRD_CONTENT, encoding="utf-8")
         self.context_path = self.root / "context.md"
         self.write_context(GOOD_CONTEXT)
         self.conn = create_db(self.db_path)
@@ -126,26 +153,58 @@ class Fixture(unittest.TestCase):
         )
 
     def add_ticket(self, state="running", current_attempt=ATTEMPT, owner=OWNER,
-                   criteria_version=2):
+                   criteria_version=2, prd_refs='["PRD-001#AC18"]', ticket_id=TICKET):
         self.conn.execute(
             "INSERT INTO tickets (id, project_id, title, deliverable, prd_path,"
             " prd_sha256, criteria, revision, criteria_version, state,"
-            " current_attempt, created_at, batch_id, owner_session_id)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (TICKET, PROJECT, "派单消息由工具生成", "交付物",
-             "PRD/PRD-001-Cindy会话工作体系.md", "a" * 64, "[]", 1,
+            " current_attempt, created_at, batch_id, owner_session_id, prd_refs)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (ticket_id, PROJECT, "派单消息由工具生成", "交付物",
+             PRD_PATH, "a" * 64, "[]", 1,
              criteria_version, state, current_attempt,
-             "2026-11-25T00:00:00+00:00", None, owner),
+             "2026-11-25T00:00:00+00:00", None, owner, prd_refs),
         )
 
-    def add_attempt(self, attempt_id=ATTEMPT, state="running"):
+    def add_attempt(self, attempt_id=ATTEMPT, state="running", ticket_id=TICKET):
         self.conn.execute(
             "INSERT INTO attempts (id, ticket_id, revision, prd_path, prd_sha256,"
             " state, session_id, created_at, coordinator_session_id,"
             " coordinator_workdir, criteria_version, batch_key)"
             " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (attempt_id, TICKET, 1, "PRD/PRD-001-Cindy会话工作体系.md", "a" * 64,
+            (attempt_id, ticket_id, 1, PRD_PATH, "a" * 64,
              state, None, "2026-11-25T00:00:00+00:00", OWNER, "{{WORKSPACE}}", 1, None),
+        )
+
+    def add_link(self, kind, to_ticket, from_ticket=TICKET):
+        self.conn.execute(
+            "INSERT INTO ticket_links (from_ticket, kind, to_ticket, created_at)"
+            " VALUES (?,?,?,?)",
+            (from_ticket, kind, to_ticket, "2026-12-16T00:00:00+00:00"),
+        )
+
+    def add_merged_ticket(self, ticket_id, summary, merged_at,
+                          prd_path=PRD_PATH, attempt_id=None):
+        if ticket_id == TICKET:
+            attempt = ATTEMPT
+        else:
+            self.add_ticket(ticket_id=ticket_id, state="done", current_attempt=None,
+                            prd_refs='["PRD-001#AC18"]')
+            self.conn.execute("UPDATE tickets SET prd_path=? WHERE id=?",
+                              (prd_path, ticket_id))
+            attempt = attempt_id or f"attempt-{ticket_id}"
+            self.add_attempt(attempt_id=attempt, ticket_id=ticket_id, state="done")
+        self.conn.execute(
+            "INSERT INTO submissions (id, attempt_id, summary, artifacts, evidence,"
+            " risks, created_at, head_sha, base_sha, conflict_preview)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (f"sub-{ticket_id}", attempt, summary, "[]", "[]", "[]",
+             merged_at, "b" * 40, "c" * 40, None),
+        )
+        self.conn.execute(
+            "INSERT INTO merges (id, ticket_id, commit_sha, target_branch,"
+            " tests, created_at, reviewed_sha) VALUES (?,?,?,?,?,?,?)",
+            (f"merge-{ticket_id}", ticket_id, "d" * 40, "master", "pass",
+             merged_at, "b" * 40),
         )
 
     def make_git_root(self):
@@ -186,8 +245,24 @@ class Prints(Fixture):
         for label, line in zip(SKELETON_LABELS, lines[:5]):
             self.assertTrue(line.startswith(label), f"缺「{label}」这一行：{line}")
         self.assertIn(OWNER, lines[1])
-        self.assertIn(f"python tools/receipt_payload.py --ticket {TICKET}", lines[4])
-        self.assertIn("git worktree add", lines[3])
+        self.assertIn(f"python {{WORKSPACE}}/tools/receipt_payload.py --ticket {TICKET}", lines[4])
+        self.assertIn(f"python {{WORKSPACE}}/tools/start_ticket.py --ticket {TICKET}", lines[2])
+        self.assertIn("--session-id <自取>", lines[2])
+        self.assertIn("get_current_session_id", lines[2])
+        self.assertIn("自取 session id", lines[2])
+        self.assertIn("幂等绑定", lines[2])
+        self.assertIn("建或复用", lines[2])
+        self.assertIn("criteria", lines[2])
+        self.assertIn("prd_refs", lines[2])
+        self.assertIn("get_ticket 读到的当前值为准", lines[2])
+        self.assertNotIn("get_ticket --request-id", lines[2])
+        self.assertNotIn("bind_session --request-id", lines[2])
+        self.assertNotIn("git worktree add", lines[2])
+        self.assertNotIn("git worktree add", lines[3])
+        self.assertIn(f".worktrees/{TICKET}", lines[3])
+        self.assertIn(f"ticket/{TICKET}", lines[3])
+        self.assertIn("start_ticket.py", lines[3])
+        self.assertIn("之后只在这棵树里改", lines[3])
         self.assertIn(TICKET, lines[0])
         self.assertIn(self.shown_root(), lines[0])
 
@@ -234,6 +309,121 @@ class Prints(Fixture):
         self.assertIn(self.shown_root(), payload["skeleton"][0])
         self.assertIn("上一轮把 icon", payload["sections"]["why"])
         self.assertIn("最容易做歪", payload["lines"][-1])
+        self.assertIn(AUTO_SEPARATOR, payload["auto_generated"][0])
+        self.assertEqual("PRD-001#AC18", payload["prd_ref_entries"][0]["ref"])
+        self.assertIn("版本：0.13", payload["prd_version_line"])
+
+
+class AutoSection(Fixture):
+    def test_valid_prd_refs_assembles_version_entries_links_and_latest_merge(self):
+        """AC18：自动段含版本行与条目原文、相关单摘要、最近已合并单 summary。"""
+        self.add_project()
+        self.make_git_root()
+        self.add_ticket(prd_refs='["PRD-001#AC18", "PRD-001#R01"]')
+        self.add_attempt()
+        self.add_ticket(ticket_id="AW-002", state="done", current_attempt=None)
+        self.add_ticket(ticket_id="AW-003", state="running", current_attempt=None)
+        self.add_ticket(ticket_id="AW-004", state="running", current_attempt=None)
+        self.add_link("blocked_by", "AW-002")
+        self.add_link("related", "AW-003")
+        self.add_link("rides_with", "AW-004")
+        self.add_merged_ticket("AW-190", "旧摘要不应出现", "2026-12-01T00:00:00+00:00")
+        self.add_merged_ticket("AW-194", "最近合并的摘要\n第二行", "2026-12-15T00:00:00+00:00")
+        self.add_merged_ticket(TICKET, "本单摘要不应出现", "2026-12-16T00:00:00+00:00")
+
+        code, out, err = self.run_tool()
+        self.assertEqual(0, code, err)
+        self.assertIn(AUTO_SEPARATOR, out)
+        self.assertIn(PRD_PATH, out)
+        self.assertIn("版本：0.13", out)
+        self.assertIn("| AC18 |", out)
+        self.assertIn("### R01 某项需求", out)
+        self.assertIn("这是 R01 的正文第二行。", out)
+        self.assertIn("blocked_by AW-002（state=done）", out)
+        self.assertIn("related AW-003（state=running）", out)
+        self.assertNotIn("AW-004", out)
+        self.assertIn("AW-194", out)
+        self.assertIn("最近合并的摘要 第二行", out)
+        self.assertNotIn("旧摘要不应出现", out)
+        self.assertNotIn("本单摘要不应出现", out)
+        # 现场段原样跟在自动段后面。
+        self.assertLess(out.index(AUTO_SEPARATOR), out.index(SEPARATOR))
+        tail = out.split(SEPARATOR, 1)[1].strip("\n")
+        self.assertEqual(GOOD_CONTEXT.rstrip("\n"), tail)
+
+    def test_no_merged_ticket_omits_summary_without_fabricating(self):
+        self.add_project()
+        self.make_git_root()
+        self.add_ticket()
+        self.add_attempt()
+        code, out, err = self.run_tool()
+        self.assertEqual(0, code, err)
+        self.assertNotIn("最近已合并单", out)
+
+    def test_empty_prd_refs_is_refused_with_prd_refs_missing(self):
+        self.add_project()
+        self.make_git_root()
+        self.add_ticket(prd_refs="[]")
+        self.add_attempt()
+        code, out, err = self.run_tool()
+        self.assertEqual(2, code)
+        self.assertEqual("", out)
+        self.assertIn("PRD_REFS_MISSING", err)
+
+    def test_null_prd_refs_is_refused_with_prd_refs_missing(self):
+        self.add_project()
+        self.make_git_root()
+        self.add_ticket(prd_refs=None)
+        self.add_attempt()
+        code, out, err = self.run_tool()
+        self.assertEqual(2, code)
+        self.assertEqual("", out)
+        self.assertIn("PRD_REFS_MISSING", err)
+
+    def test_bad_format_ref_is_refused_with_prd_ref_not_found(self):
+        self.add_project()
+        self.make_git_root()
+        self.add_ticket(prd_refs='["PRD-001#X99"]')
+        self.add_attempt()
+        code, out, err = self.run_tool()
+        self.assertEqual(2, code)
+        self.assertEqual("", out)
+        self.assertIn("PRD_REF_NOT_FOUND", err)
+        self.assertIn("PRD-001#X99", err)
+
+    def test_prd_number_mismatch_is_refused_with_prd_ref_not_found(self):
+        self.add_project()
+        self.make_git_root()
+        self.add_ticket(prd_refs='["PRD-002#AC18"]')
+        self.add_attempt()
+        code, out, err = self.run_tool()
+        self.assertEqual(2, code)
+        self.assertEqual("", out)
+        self.assertIn("PRD_REF_NOT_FOUND", err)
+        self.assertIn("PRD-002#AC18", err)
+
+    def test_body_mention_is_not_a_definition(self):
+        """正文里顺带提到 PRD-001#AC99 不算定义：必须表格行或 2–4 级标题。"""
+        self.add_project()
+        self.make_git_root()
+        self.add_ticket(prd_refs='["PRD-001#AC99"]')
+        self.add_attempt()
+        code, out, err = self.run_tool()
+        self.assertEqual(2, code)
+        self.assertEqual("", out)
+        self.assertIn("PRD_REF_NOT_FOUND", err)
+        self.assertIn("PRD-001#AC99", err)
+
+    def test_unreadable_prd_file_is_refused_with_prd_ref_not_found(self):
+        self.add_project()
+        self.make_git_root()
+        self.add_ticket()
+        self.add_attempt()
+        (self.project_root / PRD_PATH).unlink()
+        code, out, err = self.run_tool()
+        self.assertEqual(2, code)
+        self.assertEqual("", out)
+        self.assertIn("PRD_REF_NOT_FOUND", err)
 
 
 class ContextChecks(Fixture):
@@ -374,7 +564,10 @@ class NonGit(Fixture):
         code, out, err = self.run_tool()
         self.assertEqual(0, code, err)
         self.assertIn("repo_kind=non_git", out)
+        self.assertIn(f"python {{WORKSPACE}}/tools/start_ticket.py --ticket {TICKET}", out)
+        self.assertIn("--session-id <自取>", out)
         self.assertNotIn("git worktree add", out)
+        self.assertNotIn(f".worktrees/{TICKET}", out.split("开工方式：", 1)[1].split("\n", 1)[0])
 
 
 if __name__ == "__main__":

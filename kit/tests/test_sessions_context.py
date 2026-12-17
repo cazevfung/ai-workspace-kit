@@ -140,7 +140,7 @@ class MigrationTest(unittest.TestCase):
 
     def v13_database(self):
         """用当前代码建库，再把 14 与 15 才有的列都去掉（`requester_session_id` / `message_id` 是 14 加的，
-        `owner_session_id` 是 15 加的），然后 `PRAGMA user_version=13` 造出一个真正的 v13 形状。"""
+        `owner_session_id` 是 15 加的，`prd_refs` 是 17 加的），然后 `PRAGMA user_version=13` 造出一个真正的 v13 形状。"""
         Center(self.db).execute("init", {}, "init-1")
         conn = sqlite3.connect(str(self.db))
         try:
@@ -157,6 +157,8 @@ class MigrationTest(unittest.TestCase):
                          "'回执','2026-11-01','coord-1','queued',NULL)")
             conn.execute("ALTER TABLE tickets DROP COLUMN requester_session_id")
             conn.execute("ALTER TABLE tickets DROP COLUMN owner_session_id")
+            # 17 才加的 prd_refs 也要去掉，否则 16->17 再加同一列会撞 duplicate column。
+            conn.execute("ALTER TABLE tickets DROP COLUMN prd_refs")
             conn.execute("ALTER TABLE notices DROP COLUMN message_id")
             # 16 才加的 merges 四列也要去掉，否则这个夹具不是真正的 v13 形状。
             for column in ("source", "verified_by", "verified_at", "note"):
