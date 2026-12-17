@@ -51,6 +51,10 @@ FIELDS = {
     "merge_ticket": {"project_id", "ticket_id", "commit", "target_branch", "tests", "reviewed_sha", "source", "note"},
     # 只改补记行的 `verified_by` 路径写法（反斜杠 → 正斜杠），命令本身不许变（AW-116）。
     "repair_backfill_command": {"project_id", "ticket_id"},
+    # 只改已有合并记录的 `source` / `note`（AWK-125）：这是 AWK-121 那行的出口——
+    # `merge_ticket` 报 ALREADY_MERGED、`repair_backfill_command` 只收 backfill 行，
+    # 以前没有任何入口能把一条记错的来源改对。来源由工具按现场证据推，不收自报。
+    "repair_merge_provenance": {"project_id", "ticket_id", "source", "note"},
     "list_unmerged": {"project_id", "since_days"},
     "ask_ticket": {"project_id", "ticket_id", "attempt_id", "session_id", "question", "options"},
     "answer_ticket": {"project_id", "ticket_id", "question_id", "answer", "answered_by",
@@ -1501,8 +1505,27 @@ class Center:
         # `criteria=[]`——它谁都领不走（claim 报 CRITERIA_NOT_JUDGEABLE），
         # docs/protocol.md 那句「`ready` / `rework` / 在飞的单必须至少 1 项」也就成了假话。
         # 池子里的单仍然可以反复改描述而条件照旧空着（落点仍是 planned）。
-        reason, checks = text(data, "reason"), criteria(
-            data, "ready" if restarting else ticket["state"])
+        reason = text(data, "reason")
+        landing_state = "ready" if restarting else ticket["state"]
+        # 「没传 criteria」与「传了空列表」不是一件事（AWK-128）：`criteria` 在 payload
+        # 里是可选的，而这里以前用 `data.get("criteria") or []` 的等价读法，把 `None`、
+        # `[]` 与「没这个键」压成同一个值——于是只改一句话的 revise 也会把判据清成 `[]`、
+        # 把 `criteria_version` 推高一级（2026-11-28 05:20 对 planned 的 AWK-127 现场：
+        # 只改一处小节号，回执 `criteria_version 1→2`、`criteria: []`）。判据文本一旦
+        # 没了只能从 events 里重抄，而 planned 的空条件不被任何闸门拦，损失是静默的。
+        # 所以这里按**键在不在**分岔，与 deliverable 的「不传则保留」同一口径。
+        if "criteria" in data:
+            checks = criteria(data, landing_state)
+        else:
+            checks = json.loads(ticket["criteria"])
+            # 保留原值不等于放宽下限：落点不是 planned 时原值也至少要有一条，
+            # 否则 `revise_ticket(restart=true)` 就成了 AW-109 那个漏口的第二条路
+            # （planned + 空条件 → restart → 落出一行 state=ready 且 criteria=[]）。
+            # 只判条数、不重判形状：库里已有的条件行不回溯（PRD-013 D1）。
+            require(checks or landing_state in EMPTY_CRITERIA_STATES, "CRITERIA_NOT_JUDGEABLE",
+                    f"{ticket['id']} 的落点是 {landing_state}，至少要有一条判据才能落在那里；"
+                    "这次没传 criteria（不传等于保留原值），而库里那条是空的——"
+                    "先显式传回判据再改这张单；一行未写")
         deliverable = ticket["deliverable"]
         if "deliverable" in data:
             deliverable = text(data, "deliverable", 500)
@@ -1705,17 +1728,27 @@ class Center:
         require(note is not None, "INVALID_INPUT",
                 f"source={source} requires note: say which gate steps ran and which did not"
                 + (" (and when this record was filled in later)" if source == "backfill" else ""))
-        require(reviewed_sha != UNVERIFIED, "INVALID_INPUT",
-                f"source={source} needs a recorded head_sha to verify; `{UNVERIFIED}` means there is none")
-        root = conn.execute("SELECT root FROM projects WHERE id=?", (ticket["project_id"],)).fetchone()[0]
         branch = text(data, "target_branch", 200)
-        command = ancestry_proof(root, reviewed_sha, branch)
-        proc = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor",
-                               reviewed_sha, branch], capture_output=True, text=True)
-        require(proc.returncode == 0, "NOT_LANDED",
-                f"{ticket['id']} 的提交 {reviewed_sha} 不在 {branch} 里（{command} 退出 {proc.returncode}）"
-                f"：这条合并记录不能补，先查清它到底落到哪里")
+        command = self._verify_landed(conn, ticket, reviewed_sha, branch)
         return source, note, command, now()
+
+    def _verify_landed(self, conn, ticket, reviewed_sha, target_branch):
+        """当场跑一次 `merge-base --is-ancestor`，返回能原样重跑的那条命令。
+
+        `manual` / `backfill` 档与 `repair_merge_provenance` 共用这一段：`verified_by`
+        记的是真跑过的命令，不是调用方抄来的一句描述。核不过就报 `NOT_LANDED`，
+        调用方一行不写。
+        """
+        require(reviewed_sha and reviewed_sha != UNVERIFIED, "INVALID_INPUT",
+                f"this source needs a recorded head_sha to verify; `{UNVERIFIED}` means there is none")
+        root = conn.execute("SELECT root FROM projects WHERE id=?", (ticket["project_id"],)).fetchone()[0]
+        command = ancestry_proof(root, reviewed_sha, target_branch)
+        proc = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor",
+                               reviewed_sha, target_branch], capture_output=True, text=True)
+        require(proc.returncode == 0, "NOT_LANDED",
+                f"{ticket['id']} 的提交 {reviewed_sha} 不在 {target_branch} 里（{command} 退出 {proc.returncode}）"
+                f"：这条合并记录不能补，先查清它到底落到哪里")
+        return command
 
     def _repair_backfill_command(self, conn, data):
         r"""只改补记行 `verified_by` 的路径写法，命令本身一个字不许变（AW-116）。
@@ -1740,6 +1773,56 @@ class Center:
             return {"ticket_id": ticket["id"], "changed": False, "verified_by": canonical}
         conn.execute("UPDATE merges SET verified_by=? WHERE id=?", (canonical, row["id"]))
         return {"ticket_id": ticket["id"], "changed": True, "before": stored, "verified_by": canonical}
+
+    def _repair_merge_provenance(self, conn, data):
+        """只改已有合并记录的 `source` / `note`（AWK-125）。
+
+        为什么需要它：`--record-only` 以前一律写 `source=auto_merge`，一次人工合并被
+        记成「预演、临时工作树测试、真实合并、合并后测试都跑过」；而 `merge_ticket`
+        报 `ALREADY_MERGED`（一单只许一条）、`repair_backfill_command` 只收
+        `source=backfill` 的行，那行记错之后没有任何工具入口能改对。
+
+        边界：`commit_sha` / `target_branch` / `tests` / `reviewed_sha` / `created_at`
+        一个都不动——这次改的是「谁合的」，不是「合了什么」。`manual` / `backfill`
+        两档的 `verified_by` 由这里当场跑命令写下，调用方不能自报；改成 `auto_merge`
+        时 `verified_by` 清回 NULL（工具自己就是证据，不留上一个人写的命令）。
+        """
+        ticket = self._ticket(conn, data)
+        row = conn.execute("SELECT * FROM merges WHERE ticket_id=?", (ticket["id"],)).fetchone()
+        require(row is not None, "NOT_FOUND", "This ticket has no merge record to repair")
+        source = text(data, "source", 20)
+        require(source in ("auto_merge", "backfill", "manual"), "INVALID_INPUT",
+                "source must be auto_merge, backfill or manual")
+        note = text(data, "note", 1000) if "note" in data else None
+        require(note is None or source != "auto_merge", "INVALID_INPUT",
+                "note belongs to records written by hand (source=manual or backfill); "
+                "source=auto_merge writes its own provenance")
+        previous_source, previous_note = row["source"], row["note"]
+        changed = previous_source != source or previous_note != note
+        if source == "auto_merge":
+            if changed:
+                conn.execute("UPDATE merges SET source=?, note=NULL, verified_by=NULL WHERE id=?",
+                             (source, row["id"]))
+            return {"merge_id": row["id"], "ticket_id": ticket["id"], "source": source,
+                    "note": None, "verified_by": None, "verified_at": row["verified_at"],
+                    "changed": changed, "previous_source": previous_source,
+                    "previous_note": previous_note}
+        require(note is not None, "INVALID_INPUT",
+                f"source={source} requires note: say which evidence says who merged and which gate steps ran")
+        command = self._verify_landed(conn, ticket, row["reviewed_sha"], row["target_branch"])
+        if not changed:
+            # source 与 note 已经是这个值：不再改 verified_at，也不假装刚跑过一场核对。
+            return {"merge_id": row["id"], "ticket_id": ticket["id"], "source": source,
+                    "note": note, "verified_by": row["verified_by"],
+                    "verified_at": row["verified_at"], "changed": False,
+                    "previous_source": previous_source, "previous_note": previous_note}
+        verified_at = now()
+        conn.execute("UPDATE merges SET source=?, note=?, verified_by=?, verified_at=? WHERE id=?",
+                     (source, note, command, verified_at, row["id"]))
+        return {"merge_id": row["id"], "ticket_id": ticket["id"], "source": source,
+                "note": note, "verified_by": command, "verified_at": verified_at,
+                "changed": True, "previous_source": previous_source,
+                "previous_note": previous_note}
 
     def _reviewed_sha(self, conn, ticket, data):
         """合并时写下「被验收的那棵树」，并对得上才算数。

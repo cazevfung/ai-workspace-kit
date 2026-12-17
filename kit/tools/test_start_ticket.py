@@ -231,7 +231,7 @@ class StartSuccess(Fixture):
         self.assertIn("这是 R01 定义标题下的原文第一行。", out)
         self.assertNotIn("正文里顺带提到", out, "正文里顺带提到的引用不该被当成定义行")
         self.assertIn(
-            f"python {{WORKSPACE}}/tools/receipt_payload.py --ticket {ticket_id}", out
+            "python {{WORKSPACE}}/tools/receipt_payload.py --ticket " + ticket_id, out
         )
         self.assertIn("② 绑定会话", out)
         self.assertIn("③ 工作树", out)
@@ -371,7 +371,7 @@ class NonGit(Fixture):
         self.assertIn("C1", out)
         self.assertIn("| AC19 | `start_ticket.py` 表格定义行原文", out)
         self.assertIn(
-            f"python {{WORKSPACE}}/tools/receipt_payload.py --ticket {ticket_id}", out
+            "python {{WORKSPACE}}/tools/receipt_payload.py --ticket " + ticket_id, out
         )
 
 

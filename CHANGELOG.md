@@ -1,5 +1,48 @@
 # 更新记录
 
+## 0.7.0（2026-12-17）
+
+2026-12-17 发布。**这一版把套件从 0.6.0（schema 16）同步到 `D:/AI工作区` 当前 master（`cd9d900`，R-031，schema 17），并把 `KEEP_AS_IS` 的套件独有文件逐件对齐到最新工作区语义。**
+
+同步只覆盖清单里的文件，不碰套件自己的 PRD、tasks 与设计史；跑完后按发布口径做一遍脱敏，再逐件合并套件独有逻辑，最后在仓库检出与源码包两种口径下跑全量测试。
+
+### 同步了什么
+
+在套件根跑 `python maintainer/sync_from_origin.py --origin D:/AI工作区`（退出码 0）的当场输出：
+
+- 框架代码：`task_center` 8 个文件、`tools` 57 个、`tests` 42 个、`examples` 2 个；
+- 文档与钩子：`docs` 10 个、`.githooks` 1 个；
+- 技能：`skills/generic` 119 个文件（22 个通用技能）、`skills/workspace` 43 个文件（7 个工作区技能）；
+- 设计史：`design/PRD` 19 个文件；套件自有的 `kit/PRD/` 8 份、`kit/tasks/` 起步模板 4 件没有动。
+- 同步后的自动脱敏清理了 12 个文件里的本机用户名与真实会话 id；随后 `python maintainer/redact_for_public.py --check` 退出码 0。
+
+对外可见的新能力包括：中心库 schema 17 的 `prd_refs`（`create_ticket` / `revise_ticket` 可选传，`get_ticket` 返回，PRD 引用只认表格定义行或 2–4 级标题）；`tools/start_ticket.py` 一条命令完成核对、绑定、建/复用工作树并打印 criteria、`prd_refs` 条目原文与回执命令；`dispatch_payload.py` 在派单消息里自动装配 `prd_refs` 对应条目原文；PRD-016 的 `list_tickets` 并行取数与 `work_gate --list` 进程内只读快照；PRD-017 的 glob 测试并行（固定默认 4 worker）与预演/真实树相同时跳过第二次全量测试；以及 `patrol_prerun.py`、`storage_governance.py`、`test_prd_refs.py`、`test_behind_parallel.py`、`docs/cindy-host-tools.md`、`docs/record-notice-identity.md` 等新文件。套件原有的 `repair_merge_provenance`、`--fix-provenance` 与 `revise_ticket` 不传 `criteria` 时保留原判据的语义也保留在同步后的代码里。
+
+### KEEP_AS_IS 怎么收口
+
+`KEEP_AS_IS` 里的套件独有文件没有直接删掉或让同步覆盖，而是逐件对照最新工作区合并：
+
+- `kit/tools/auto_merge.py`：合入 PRD-017 的 glob 并行（`GLOB_WORKERS_DEFAULT = 4`）与「预演树与真实树相同时跳过第二次全量测试」；保留套件三层测试命令解析（`.agents/ticket-config.json`）、`default_target`、`test_timeout_in`、源分支不领先时的提示，以及 `--record-only` 推来源、`--fix-provenance`、补完记录后清 journal 的语义。
+- `kit/tools/work_gate.py`：合入新版 `TicketSnapshot` 只读快照与页缓存；保留走 `tools/center_config.py` 的中心库发现。
+- `kit/docs/protocol.md`：更新到 schema 17，含 `prd_refs`、`repair_merge_provenance` 与 `INPUT_UNREADABLE`，保留「发布类工单的提交落在哪里」整节；新同步进来的 `start_ticket.py` 路径已按脱敏口径替换。
+- `kit/tools/test_eol_check.py`：保留套件里「检出根 / 内容根」分开算的适配，并合入最新工作区的共用克隆写法；非 git 工作树改为类级 skip 而不是导入期异常。
+- `kit/tools/test_work_gate.py` 与拆分后的 `kit/tools/test_auto_merge_zones.py`：非 git 工作树里按 `project_doctor.is_repository()` 判不出就 skip 并写明补法（断言保留）。
+- `kit/tools/test_auto_merge.py` 拆成工作区那 5 个模块（旧 2550 行单文件已删除，不再重复并存）；AWK-125/126 的 7 条补记来源与 journal 用例搬到 `test_auto_merge_gates.py`，夹具方法补在拆分后的主模块里。
+- `kit/task_center/__main__.py`：保留 `INPUT_UNREADABLE` 与直接跑文件入口；同步后的核心文件同时补回套件侧的 `repair_merge_provenance` 与 `revise_ticket` 保留原判据语义。
+- `kit/tools/test_start_ticket.py`：按未安装源码里的 `{{WORKSPACE}}` 字面量断言回执命令，避免同步后的占位符断言失配。
+
+### 用例数与闸门
+
+**本机仓库（git 检出）**：`python tools/run_tests.py` 汇总 `tests/ 423 OK；tools/ 824 OK | 合计 1247 项`，末行 `结果：全部通过`；2 条 skip（`test_close_gate` 与 `test_doc_gate` 各 1 条，前提不成立）。`python verify/verify_install.py` 24/24 项全部 PASS。`python maintainer/redact_for_public.py --check` 退出码 0。
+
+**源码包（非 git 目录）**：把 `dist/ai-workspace-kit-0.7.0-source.zip` 解到非 git 临时目录跑同一条命令，汇总同样是 `tests/ 423 OK；tools/ 824 OK | 合计 1247 项`，末行 `结果：全部通过`；9 条 skip（`test_eol_check` 4 条、`test_doc_gate` 2 条、`test_auto_merge_zones` 1 条、`test_work_gate` 1 条、`test_close_gate` 1 条），前提都是该目录不是 git 工作树或对应的暂存区前提不成立，没有把断言改成迁就环境。
+
+### 发布件
+
+- `VERSION` 与 `plugin/draft/ghost.json` 的 `version` 都改为 `0.7.0`；`CHANGELOG.md`、`README.md` 与 `README.en.md` 同步更新到 0.7.0 的版本、技能数、用例数与新增能力。
+- `dist/` 只剩 `ai-workspace-kit-0.7.0.cindy`（`python tools/pack_plugin.py` 打出，旧 `ai-workspace-kit-0.6.0.cindy` 已用 `git rm` 删除）与 `ai-workspace-kit-0.7.0-source.zip`（`git archive --format=zip --prefix=ai-workspace-kit-0.7.0/ HEAD` 生成）。
+- `v0.5.0` / `v0.5.1` / `v0.5.2` / `v0.6.0` 已发 tag 与 Release 都没动；本单只交 `ticket/AWK-129` 分支，不 push、不合并 master、不打 `v0.7.0` tag、不建 GitHub Release（由协调会话在独立验收通过后做）。
+
 ## 0.6.0（2026-11-25）
 
 2026-11-25 发布。**这一版把套件追到工作区源码的当前状态：`D:/AI工作区` 那边已经往前走了好几轮，而套件停在 0.5.2，`relocate_project`、`invariants`、`sleep_audit`、`dispatch_payload` 这些能力用户一次装都装不到。**

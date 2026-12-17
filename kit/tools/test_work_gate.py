@@ -216,6 +216,47 @@ class PagesTest(unittest.TestCase):
         self.assertEqual([item["id"] for item in tickets], [item["id"] for item in got])
         self.assertEqual([0, 100], center.offsets, "第一页满 100 张就必须接着翻")
 
+    def test_page_cache_makes_second_read_of_a_project_free(self):
+        """同一趟里同一个项目只翻一次：`--list` 三处各扫一遍，重复翻页就是重复算 behind（PRD-016）。"""
+        tickets = [{"id": f"T-{index:03d}"} for index in range(1, 126)]
+
+        class Fake:
+            def __init__(self):
+                self.offsets = []
+
+            def execute(self, operation, payload=None, request_id=None):
+                self.offsets.append(payload["offset"])
+                page = tickets[payload["offset"]:payload["offset"] + payload["limit"]]
+                return {"ok": True, "result": {"items": page}}
+
+        center, cache = Fake(), {}
+        first = work_gate.pages(center, "p1", cache)
+        self.assertEqual([0, 100], center.offsets)
+        second = work_gate.pages(center, "p1", cache)
+        self.assertEqual([0, 100], center.offsets, "第二次不该再问库")
+        self.assertEqual([item["id"] for item in first], [item["id"] for item in second])
+        # 交出去的是一份拷贝：调用方改它不该把快照改脏。
+        second.clear()
+        self.assertEqual(125, len(work_gate.pages(center, "p1", cache)))
+
+    def test_page_cache_is_per_project_and_per_run(self):
+        """快照按项目号分开，且不跨运行：换一趟（新字典）就重新翻页。"""
+        class Fake:
+            def __init__(self):
+                self.calls = 0
+
+            def execute(self, operation, payload=None, request_id=None):
+                self.calls += 1
+                return {"ok": True, "result": {"items": [{"id": f"{payload['project_id']}-1"}]}}
+
+        center = Fake()
+        cache = {}
+        self.assertEqual("p1-1", work_gate.pages(center, "p1", cache)[0]["id"])
+        self.assertEqual("p2-1", work_gate.pages(center, "p2", cache)[0]["id"])
+        self.assertEqual(2, center.calls, "两个项目各翻一次")
+        work_gate.pages(center, "p1", {})
+        self.assertEqual(3, center.calls, "新一趟（新快照）要重新读")
+
 
 class ListCommandTest(unittest.TestCase):
     """`--list` 回答的是「现在有没有人在做」，读不了库时必须当场失败。
@@ -361,18 +402,16 @@ class ListCommandTest(unittest.TestCase):
             "轮次：R-901\n状态：进行中\n项目：other\n", encoding="utf-8")
         self.ok("register_project", {"project_id": "other", "name": "另一个仓库", "root": str(other)})
 
-        center_class = work_gate.load_center()
-        original_loader = work_gate.load_center
+        original_rows = work_gate._snapshot_ticket_rows
 
-        class Locked(center_class):
-            def execute(self, operation, payload=None, request_id=None):
-                if operation == "list_tickets" and (payload or {}).get("project_id") == "other":
-                    return {"ok": False,
-                            "error": {"code": "STORAGE_ERROR", "message": "database is locked"}}
-                return super().execute(operation, payload, request_id)
+        def locked_rows(db_path, project_id):
+            if project_id == "other":
+                raise work_gate.CenterUnreadable("STORAGE_ERROR", "database is locked",
+                                                 step="list_tickets")
+            return original_rows(db_path, project_id)
 
-        work_gate.load_center = lambda: Locked
-        self.addCleanup(setattr, work_gate, "load_center", original_loader)
+        work_gate._snapshot_ticket_rows = locked_rows
+        self.addCleanup(setattr, work_gate, "_snapshot_ticket_rows", original_rows)
 
         code, out, err = self.list_command(self.copy_database("center-locked.sqlite3"))
         self.assertEqual(1, code, out + err)
@@ -412,21 +451,66 @@ class ListCommandTest(unittest.TestCase):
         self.assertIn("running", out)
         self.assertIn("session-repo", out)
 
+    def test_list_read_path_uses_only_the_lightweight_snapshot(self):
+        """R6：`--list` 不再穿 `list_tickets` / `get_ticket`，也不起 git 子进程。
+
+        省下来的成本来自同一趟只读快照：在途表与项目现场不再各读一遍全量详情，
+        `--list` 也不为不展示的 behind 列起 357 个 git 进程；对外 list_tickets 一字未改。
+        """
+        good = self.copy_database("center-light-path.sqlite3")
+        center_class = work_gate.load_center()
+        original_loader = work_gate.load_center
+        operations = []
+
+        class Counting(center_class):
+            def execute(self, operation, payload=None, request_id=None):
+                operations.append(operation)
+                return super().execute(operation, payload, request_id)
+
+        work_gate.load_center = lambda: Counting
+        self.addCleanup(setattr, work_gate, "load_center", original_loader)
+        original_run = work_gate.subprocess.run
+        git_calls = []
+
+        def counting_run(*args, **kwargs):
+            command = args[0] if args else kwargs.get("args")
+            if isinstance(command, (list, tuple)) and command and str(command[0]).lower().startswith("git"):
+                git_calls.append(list(command))
+            return original_run(*args, **kwargs)
+
+        work_gate.subprocess.run = counting_run
+        self.addCleanup(setattr, work_gate.subprocess, "run", original_run)
+        code, out, err = self.list_command(good)
+        self.assertEqual(0, code, out + err)
+        self.assertEqual(["list_projects"], operations, "只校验一次 schema / 取项目表，不调 list_tickets 或 get_ticket")
+        self.assertEqual([], git_calls, "--list 不展示 behind，内部快照不应起 git 子进程")
+
+    def test_list_snapshot_is_rebuilt_each_run(self):
+        """快照不跨运行：同一份库改完状态后，下一次 `--list` 立刻读到新状态。"""
+        good = self.copy_database("center-fresh-snapshot.sqlite3")
+        code, out, err = self.list_command(good)
+        self.assertEqual(0, code, out + err)
+        self.assertIn(self.tid("repo-1"), out)
+        with contextlib.closing(sqlite3.connect(str(good))) as conn:
+            conn.execute("UPDATE attempts SET state='submitted' WHERE ticket_id=?", (self.tid("repo-1"),))
+            conn.commit()
+        code, out, err = self.list_command(good)
+        self.assertEqual(0, code, out + err)
+        self.assertNotIn(self.tid("repo-1"), out, "下一次运行要重新读库，不能沿用上一次的进程内快照")
+
     # --- AW-163：一张单读不出来，不该让整份在途清单读不出来 -------------------
 
     def flaky_center(self, broken_ticket, message):
-        """让某个工单号的 `get_ticket` 失败，其余照常：现场就是这么坏的（HSE-007 的旧提交）。"""
-        center_class = work_gate.load_center()
-        original_loader = work_gate.load_center
+        """让某个工单号的快照读取失败，其余照常：现场就是这么坏的（HSE-007 的旧提交）。"""
+        original_ticket = work_gate.snapshot_ticket
 
-        class Flaky(center_class):
-            def execute(self, operation, payload=None, request_id=None):
-                if operation == "get_ticket" and (payload or {}).get("ticket_id") == broken_ticket:
-                    return {"ok": False, "error": {"code": "INVALID_INPUT", "message": message}}
-                return super().execute(operation, payload, request_id)
+        def flaky(row, merges):
+            if row.get("id") == broken_ticket:
+                raise work_gate.SnapshotTicketError("INVALID_INPUT", message)
+            return original_ticket(row, merges)
 
-        work_gate.load_center = lambda: Flaky
-        self.addCleanup(setattr, work_gate, "load_center", original_loader)
+        work_gate.snapshot_ticket = flaky
+        self.addCleanup(setattr, work_gate, "snapshot_ticket", original_ticket)
 
     def test_one_unreadable_ticket_still_lists_the_rest(self):
         """一张单读不出来：其余照常打印、汇总行照旧，坏的那张逐条点名（AW-163）。

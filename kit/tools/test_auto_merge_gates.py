@@ -235,6 +235,135 @@ class RecordOnlyTest(RepoFixture):
         self.assertEqual(before, self.head())
         self.assertTrue(self.branch_exists())
 
+    # --- AWK-125：补记时能分清「工具合到一半断了」与「别人手工合的」 ---------
+
+    def test_tool_journal_means_auto_merge(self):
+        """有 journal（step=merged）→ 工具自己合过：source=auto_merge，note 留空。
+
+        这是「auto_merge 自己合完、记录没写」的现场（AWK-122）：真实合并之后工具
+        立刻写了 `.data/merge-journal/<单号>.json`，step 会从 merged 走到 tests-passed。
+        """
+        commit = self.merged_without_record()
+        auto_merge.write_journal(self.repo, self.TICKET, {
+            "ticket_id": self.TICKET, "commit": commit, "step": "merged",
+        })
+        code, out = self.run_merge(record_only=True)
+        self.assertEqual(0, code, out)
+        self.assertEqual(1, len(self.records), out)
+        self.assertEqual(commit, self.records[0]["commit"])
+        self.assertEqual("auto_merge", self.records[0]["source"])
+        self.assertIsNone(self.records[0].get("note"),
+                          "工具自己合过的不写 note：source=auto_merge 已经说明四步都跑过")
+        self.assertIn("step=merged", out)
+        self.assertIn("source=auto_merge", out)
+
+    def test_record_only_clears_the_journal_after_writing_the_record(self):
+        """补记录成功后 journal 不再存在（AWK-126）——与正常路径第 7 步同一口径。"""
+        commit = self.merged_without_record()
+        journal = auto_merge.journal_path(self.repo, self.TICKET)
+        auto_merge.write_journal(self.repo, self.TICKET, {
+            "ticket_id": self.TICKET, "commit": commit, "step": "merged",
+        })
+        self.assertTrue(journal.is_file(), "这个现场得先有停在 merged 的 journal")
+
+        code, out = self.run_merge(record_only=True)
+        self.assertEqual(0, code, out)
+        self.assertFalse(journal.exists(), "记录写成功之后 journal 必须被清掉")
+        self.assertIn("合并进程记录已清", out)
+        self.assertEqual(1, len(self.records), out)
+        self.assertEqual(commit, self.records[0]["commit"])
+        self.assertEqual("auto_merge", self.records[0]["source"],
+                         "清 journal 必须排在推来源与写记录之后，否则这里会变成 manual")
+        self.assertEqual(commit, self.head(), "--record-only 不许动目标分支")
+        self.assertFalse(self.worktree_dir().exists(), "工作树没清掉")
+        self.assertFalse(self.branch_exists(), "分支没清掉")
+
+    def test_red_tests_keep_the_journal_untouched(self):
+        """测试红那条分支上 journal 原样留着（AWK-126 C3）。"""
+        commit = self.merged_without_record()
+        journal = auto_merge.journal_path(self.repo, self.TICKET)
+        auto_merge.write_journal(self.repo, self.TICKET, {
+            "ticket_id": self.TICKET, "commit": commit, "step": "merged",
+        })
+        before = journal.read_text(encoding="utf-8")
+        self.write("tests/test_bad.py", FAILING)
+        self.commit("red on master")
+
+        code, out = self.run_merge(record_only=True)
+        self.assertEqual(1, code, out)
+        self.assertEqual([], self.records, "红的时侯一条记录都不许写")
+        self.assertTrue(journal.is_file(),
+                        "测试红时 journal 不许清：那是下次唯一看得出做到哪一步的东西")
+        self.assertEqual(before, journal.read_text(encoding="utf-8"),
+                         "journal 内容也不许改（不标记任何 step）")
+        self.assertTrue(self.worktree_dir().is_dir(), "红的时侯不许清场")
+        self.assertTrue(self.branch_exists())
+
+    def test_no_journal_means_a_hand_merge_with_evidence_in_the_note(self):
+        """没有 journal + reflog 是 `commit (merge)` → 手工合并：source=manual，note 写依据。"""
+        commit = self.merge_left_unrecorded(by_hand=True)
+        code, out = self.run_merge(record_only=True)
+        self.assertEqual(0, code, out)
+        self.assertEqual(1, len(self.records), out)
+        row = self.records[0]
+        self.assertEqual("manual", row["source"])
+        self.assertIn(".data/merge-journal/AW-900.json", row["note"])
+        self.assertIn("commit (merge)", row["note"])
+        self.assertIn("冲突预演", row["note"], "note 要写清闸门哪几步没跑")
+        self.assertIn("全量测试", row["note"])
+        self.assertEqual(commit, row["commit"])
+        self.assertIn("source=manual", out)
+
+
+class FixProvenanceTest(RepoFixture):
+    """`--fix-provenance`（AWK-125）：只改已有合并记录的 source / note，别的列一个不动。"""
+
+    def seed_record(self, commit, source="auto_merge", note=None):
+        self.ticket_info["merges"] = [{
+            "id": "cab4b7e7-584a-4387-802e-25fa2b86bbe0",
+            "commit_sha": commit,
+            "target_branch": "master",
+            "tests": "tests/ 396 OK  tools/ 739 OK  | 合计 1135 项",
+            "reviewed_sha": self.branch_tip(),
+            "source": source,
+            "verified_by": None,
+            "verified_at": "2026-11-25T16:03:45Z",
+            "note": note,
+        }]
+
+    def test_hand_merge_is_rewritten_to_manual_with_the_evidence(self):
+        commit = self.merge_left_unrecorded(by_hand=True)
+        self.seed_record(commit)
+        code, out = self.run_repair()
+        self.assertEqual(0, code, out)
+        self.assertEqual(1, len(self.repairs), out)
+        payload = self.repairs[0]
+        self.assertEqual("manual", payload["source"])
+        self.assertIn("commit (merge)", payload["note"])
+        self.assertIn("merge-journal/AW-900.json", payload["note"])
+        self.assertIn("冲突预演", payload["note"])
+        self.assertEqual({"project_id", "ticket_id", "source", "note"}, set(payload))
+        self.assertIn("source=auto_merge", out, "输出要点名改前是什么")
+        self.assertIn("source=manual", out, "输出要点名改后是什么")
+
+    def test_an_already_correct_row_is_left_alone(self):
+        commit = self.merge_left_unrecorded(by_hand=True)
+        self.seed_record(commit)
+        self.run_repair()
+        payload = self.repairs[0]
+        self.ticket_info["merges"][0].update(source=payload["source"], note=payload["note"])
+        code, out = self.run_repair()
+        self.assertEqual(0, code, out)
+        self.assertEqual(1, len(self.repairs), "已经一致时不许再写一次")
+        self.assertIn("没有改任何字段", out)
+
+    def test_without_a_merge_record_there_is_nothing_to_repair(self):
+        code, out = self.run_repair()
+        self.assertEqual(1, code, out)
+        self.assertIn("没有合并记录", out)
+        self.assertEqual([], self.repairs)
+
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,35 +27,38 @@ REPO = Path(__file__).resolve().parent.parent
 WORKSPACE = REPO / ".data" / "lf-check"
 
 
-def git_root(path: Path) -> Path:
+def git_root(path: Path) -> Path | None:
     """检出根。**必须分开算**：套件仓库的工作区内容住在 `kit/` 下，`kit/` 自己
     不是一个 git 检出（`.git` 在仓库根），`git clone kit/` 会报
     `does not appear to be a git repository`；装出来的工作区里两者是同一个目录。
+
+    判不出（非 git 工作树、还没提交）时返回 None，由类级 skip 负责说清前提不成立——
+    不要在导入模块时抛 SkipTest：按文件并行的测试入口会把导入期异常记为加载失败。
     """
     process = subprocess.run(
         ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
     )
     if process.returncode != 0:
-        raise unittest.SkipTest(f"{path} 不是一个 git 检出，验不了行尾规则：{process.stderr}")
+        return None
     root = Path(process.stdout.strip()).resolve()
-    # 刚 `git init` 过、还没提交的仓库：`rev-parse HEAD` 是 unborn HEAD，没有可克隆的树。
-    # 这不是「规则没生效」，是「还没有东西可验」，跳过并写明补法。
     born = subprocess.run(
         ["git", "-C", str(root), "rev-parse", "--verify", "HEAD"],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
     )
     if born.returncode != 0:
-        raise unittest.SkipTest(
-            f"{root} 还没有任何提交，没有可克隆的树：想真跑先在这里 git add -A && git commit -m init"
-        )
+        return None
     return root
 
 
 GIT_ROOT = git_root(REPO)
+GIT_PROBLEM = (
+    f"{REPO} 不是一个有提交的 git 检出（或没有 git）：验不了行尾规则；"
+    "想真跑先在这个目录 git init 并提交一次"
+)
 # 内容根在检出根里的位置：套件仓库里是 `kit`，装出来的工作区里是 `.`。
 # 扫的是「内容根」，属性文件却读「检出根」那一份——属性按仓库存，不按子目录存。
-CONTENT_PREFIX = REPO.resolve().relative_to(GIT_ROOT)
+CONTENT_PREFIX = REPO.resolve().relative_to(GIT_ROOT) if GIT_ROOT is not None else Path(".")
 
 
 def git(*args, cwd: Path, expect: int | None = 0) -> str:
@@ -109,12 +112,27 @@ class WorkspaceCase(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
 
 
-@unittest.skipUnless(shutil.which("git"), "需要 git 才能验行尾规则")
+@unittest.skipUnless(shutil.which("git") and GIT_ROOT is not None, GIT_PROBLEM)
 class FreshCloneTest(WorkspaceCase):
-    """C3：受管文本在临时克隆里落地是 LF。"""
+    """C3：受管文本在临时克隆里落地是 LF。
+
+    这三条用例只读那一份检出、互不改写，整个类共用一个克隆：
+    每条用例各克隆一次整仓，等于把同一个结论重复算三遍（PRD-017 R4）。
+    克隆本身仍是 `core.autocrlf=true` 的干净检出，验的是「换台机器」的样子。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        WORKSPACE.mkdir(parents=True, exist_ok=True)
+        cls._tmp = Path(tempfile.mkdtemp(prefix="aw137-", dir=WORKSPACE))
+        cls.clone, cls.content = fresh_clone(cls._tmp / "lf")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
 
     def test_fresh_clone_checks_out_lf(self):
-        clone, content = fresh_clone(self.tmp / "lf")
+        content = type(self).content
         report = check_eol.scan(content)
         self.assertEqual([], report.problems,
                          "临时克隆里出现了 LF 以外的受管文本：\n" + "\n".join(report.problems))
@@ -123,7 +141,7 @@ class FreshCloneTest(WorkspaceCase):
         self.assertIn("docs/protocol.md", report.managed)
 
     def test_c1_three_paths_declare_eol_lf(self):
-        clone, content = fresh_clone(self.tmp / "attrs")
+        content = type(self).content
         # 三个路径各代表一类：文档、PRD 正文、引擎源码。套件里的 PRD-001 是
         # 《工作区使用与工单体系》（上游那份叫《Cindy 会话工作体系》，名字不同）。
         for path in ("docs/protocol.md", "PRD/PRD-001-工作区使用与工单体系.md",
@@ -132,7 +150,7 @@ class FreshCloneTest(WorkspaceCase):
             self.assertTrue(line.endswith("eol: lf"), f"{path} 的属性是 {line!r}，不是 eol: lf")
 
     def test_binary_fixture_is_left_alone(self):
-        clone, content = fresh_clone(self.tmp / "bin")
+        clone, content = type(self).clone, type(self).content
         fixture = "tests/fixtures/claims/export.bin"
         inside = (CONTENT_PREFIX / fixture).as_posix() if CONTENT_PREFIX != Path(".") else fixture
         # 二进制「不受影响」只能拿字节说话：它在索引里就是二进制，检出后必须逐字节相同。
@@ -144,7 +162,7 @@ class FreshCloneTest(WorkspaceCase):
                          "二进制文件被当成受管文本了，说明 text=auto 没起作用")
 
 
-@unittest.skipUnless(shutil.which("git"), "需要 git 才能验行尾规则")
+@unittest.skipUnless(shutil.which("git") and GIT_ROOT is not None, GIT_PROBLEM)
 class MissingRuleTest(WorkspaceCase):
     """C4：删掉那条规则，自检必须红并点名是哪个路径。"""
 

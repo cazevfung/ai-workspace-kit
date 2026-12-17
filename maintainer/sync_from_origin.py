@@ -67,11 +67,18 @@ KEEP_AS_IS = {
     "kit/tools/test_work_gate.py":
         "源码包里那一条要读暂存区，非 git 工作树里 skip（0.5.2 修过，原工作区那份没有）",
     "kit/tools/test_auto_merge.py":
-        "同上：钉住收尾包的那条用例在非 git 工作树里判不全，skip 并写明补法",
+        "拆分后的主模块：保留 AWK-125/126 补记来源与 journal 用例要用的夹具方法"
+        "（merge_left_unrecorded / run_repair / repairs），原工作区没有 repair_provenance 这一档",
+    "kit/tools/test_auto_merge_gates.py":
+        "承载 AWK-125/126 的补记来源、--fix-provenance 与 journal 用例；原工作区那份没有这些用例",
+    "kit/tools/test_auto_merge_zones.py":
+        "钉住收尾包的那条用例在非 git 工作树里判不全，按 project_doctor.is_repository() skip 并写明补法（AWK-115）",
     "kit/task_center/__main__.py":
         "INPUT_UNREADABLE（读不到 --input 时单独报）与「直接跑文件」的入口",
     "kit/docs/protocol.md":
-        "套件独有的两节：schema 16 命令面说明、发布类工单的提交落在哪里",
+        "套件独有的两节：schema 面说明、发布类工单的提交落在哪里",
+    "kit/tools/test_start_ticket.py":
+        "同步把回执命令里的原工作区路径换成 {{WORKSPACE}} 占位符后，未安装的套件源码下输出是字面量占位符；断言按字面量写",
 }
 
 
