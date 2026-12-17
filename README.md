@@ -8,7 +8,7 @@ English version: [README.en.md](README.en.md)
 
 [它解决什么问题](#它解决什么问题) · [它是什么](#它是什么) · [上下文边界](#上下文边界) · [一张单的一生](#一张单的一生) · [闸门与判定点](#闸门与判定点) · [已知限制](#已知限制) · [安装](#安装) · [验证与 demo](#验证与-demo)
 
-这套流程在一个真实项目里跑过几十张工单，去掉项目专属内容之后打包成本套件，当前版本 0.7.0。运行需要 Python 3.10+，以及一个会读 `AGENTS.md` 的 agent 宿主。Cindy 里的派发已实测（`create_project` / `send_to_session`）；Claude Code、Codex 这类宿主只保证「文件、脚本与 cron」这一层，派单按下文「两种宿主」那一节的手工计划走——本套件没有在这些宿主上真跑过完整闭环，所以不写「已支持」。
+这套流程在一个真实项目里跑过几十张工单，去掉项目专属内容之后打包成本套件，当前版本 0.7.1。运行需要 Python 3.10+，以及一个会读 `AGENTS.md` 的 agent 宿主。Cindy 里的派发已实测（`create_project` / `send_to_session`）；Claude Code、Codex 这类宿主只保证「文件、脚本与 cron」这一层，派单按下文「两种宿主」那一节的手工计划走——本套件没有在这些宿主上真跑过完整闭环，所以不写「已支持」。
 
 ---
 
@@ -33,11 +33,13 @@ English version: [README.en.md](README.en.md)
 
 需求先落成工单才能开工：写清交付物（主题，以及明确不覆盖什么）与验收条件，绑定 PRD 路径与内容哈希。验收条件写不出来，说明需求还没想清楚，就先不开工。PRD 内容一改，哈希对不上，旧提交被 `STALE_PRD` 拒绝，必须显式 `revise_ticket`。
 
+非平凡目标在开第一张工单前还要过方案简报：面向用户的主理会话先读项目仓库、PRD、历史决策与验收记录，按 `docs/brief-template.md` 写出六节简报（说明见 `docs/briefs.md`），跑 `python tools/brief_gate.py <brief.md>` 过闸，再决定开不开单、拆几张。执行会话开工前先读简报与项目规范；遇到实质歧义按 `docs/briefs.md` 用 `send_to_session` 直接给 owner 母会话回问（`question_payload.py` 可生成完整入参），`ask_ticket` 只在需要把工单置 `blocked` 时作可选记录。
+
 ### 派活
 
 工单按项目归属派到对应工作区，由一个新开的执行会话接手；协调会话拿自己的标识去绑定会被 `SELF_DISPATCH` 拒绝。同一项目默认一次只跑一张单，已有在途工单时 `claim_ticket` 报 `DISPATCH_BUSY`；确需并行，显式传 `allow_parallel`。
 
-工单可以用一条命令开工：执行会话用 `python tools/start_ticket.py --ticket <单号> --session-id <自取>` 完成核对、绑定会话、建或复用工作树，并打印判据、`prd_refs` 对应条目原文与回执命令；`dispatch_payload.py` 在派单时自动装配 PRD 引用原文（只认定义行或标题），中心库 schema 17 的 `tickets.prd_refs` 负责把引用记在工单上（`create_ticket` / `revise_ticket` 可选传，`get_ticket` 返回）。
+工单可以用一条命令开工：执行会话用 `python tools/start_ticket.py --ticket <单号> --session-id <自取>` 完成核对、绑定会话、建或复用工作树，并打印判据、`prd_refs` 对应条目原文、回执命令与回问提示；传 `--brief <brief.md>` 时还会先校验简报并打印路径与 §1 / §5 原文。`dispatch_payload.py` 在派单时自动装配 PRD 引用原文（只认定义行或标题），传 `--brief` 时把简报路径与 §1 / §4 / §5 原文注进派单材料；中心库 schema 17 的 `tickets.prd_refs` 负责把引用记在工单上（`create_ticket` / `revise_ticket` 可选传，`get_ticket` 返回）。
 
 ### 盯活
 
@@ -122,6 +124,8 @@ graph LR
 | 检查 | 它拦什么 | 什么时候跑 |
 | --- | --- | --- |
 | `work_gate.py` | 没有工单就想提交；工单不属于本仓库；尝试没绑定或已经结束 | git commit 钩子，每次提交 |
+| `brief_gate.py` | 方案简报缺节、某节为空或留着裸占位符 | 开第一张工单之前 |
+| `question_payload.py` | 回问参数靠手抄漏掉 `target_session_id`、工单号或执行会话 id | 执行会话需要向 owner 母会话回问时 |
 | `doc_gate.py` | 计划没读 PRD、没写依据、缺节、完成证据不可判定 | 写计划之后、开工之前 |
 | `close_gate.py` | 收尾包缺节、状态位没改、说有在途单其实没有 | 说「这一轮结束」之前 |
 | `intake_gate.py` | 交接包缺节就想把长线任务交进来 | 交接时 |
@@ -214,15 +218,15 @@ python install.py --allow-user-config         # 允许写用户级配置（沙�
 ```bash
 cd ~/ai-workspace
 python tools/work_gate.py --list     # 开工第一条命令
-python tools/run_tests.py            # 应全部通过：tests/ 423 + tools/ 824 = 1247 项，失败 0
+python tools/run_tests.py            # 应全部通过：tests/ 423 + tools/ 862 = 1285 项，失败 0
 python tools/doc_gate.py --all       # 应退出 0
 ```
 
 **从源码包跑测试要先知道一件事。** Release 里的 `*-source.zip` 解压出来**不是 git 工作树**，
-直接 `python tools/run_tests.py` 会看到 9 条 skip（`test_eol_check` 4 条、`test_doc_gate` 2 条、
-`test_auto_merge_zones` 1 条、`test_work_gate` 1 条、`test_close_gate` 1 条），前提都是该目录不是 git
-工作树或对应的暂存区前提不成立，它们跳过并写明原因。
-skip 不等于失败——汇总行仍是「全部通过」。想把 1247 项一条不落地跑完，先在这个目录
+直接 `python tools/run_tests.py` 会看到 10 条 skip（`test_eol_check` 4 条、`test_doc_gate` 2 条、
+`test_auto_merge_zones` 1 条、`test_work_gate` 1 条、`test_close_gate` 1 条、`test_brief_gate` 1 条），前提都是该目录不是 git
+工作树、对应的暂存区前提不成立，或原工作区的 dogfood 简报不在包里，它们跳过并写明原因。
+skip 不等于失败——汇总行仍是「全部通过」。想把 1285 项一条不落地跑完，先在这个目录
 `git init` 并提交一次，再跑同一条命令。
 
 装完还要把工作区接进宿主、把业务仓库接进工作区：
@@ -295,14 +299,14 @@ python tools/add_project.py D:/my-project
 
 **为什么这一步不能省**：`tools/auto_merge.py` 的测试命令按三层解——`tools/merge-projects.json` 里按 `project_id` 登记的那一条（优先）→ 目标仓库自己的 `.agents/ticket-config.json`（就是 `add_project.py` 写的这份）→ 缺省的 `python tools/run_tests.py`。所以不配不会静默通过：缺省这一层跑的是本工作区的测试入口，而仓库里没有那份脚本时它报的是 `NO_TEST_COMMAND`（「这个项目没配测试命令」），不是「测试通过」。项目的测试入口与工作区不一样（鸿蒙客户端的 `node tests/*.test.mjs`、抠图实验室的 `pytest tests`）就必须配进去；「没跑测试」长得像「跑过了」才是这一步真正要防的事。
 
-用例数以 `run_tests.py` 的汇总行为准，每个 tag 会变；当前套件在隔离的用户级目录（`--agents-home`）下装出来是 1247 项（`tests/` 423、`tools/` 824）。
+用例数以 `run_tests.py` 的汇总行为准，每个 tag 会变；当前套件在隔离的用户级目录（`--agents-home`）下装出来是 1285 项（`tests/` 423、`tools/` 862）。
 这句话是在装出来的现场实测的，不是只在源码树里跑绿的：
 
 ```bash
 # 临时工作区 + 隔离的用户级目录（--agents-home），不碰您自己的 ~/.agents
 DRILL=/tmp/awk104-drill
 python install.py --workspace "$DRILL/ws" --agents-home "$DRILL/home/.agents" --allow-user-config
-cd "$DRILL/ws" && python tools/run_tests.py      # 末行应写「结果：全部通过」，合计 1247 项
+cd "$DRILL/ws" && python tools/run_tests.py      # 末行应写「结果：全部通过」，合计 1285 项
 python verify/verify_receipt.py --workspace .    # 装完 verify/ 就在工作区里，不用回源码树找
 ```
 
@@ -312,7 +316,7 @@ python verify/verify_receipt.py --workspace .    # 装完 verify/ 就在工作�
 
 #### 与上游工作区的已知差异
 
-引擎与工具已经同步到工作区当前的状态（中心库 schema 17）：迁移 9–17、发号（`projects.next_number`）、`planned` 与依赖边、车次（`batches`）、提交时的冲突预演、`criteria_version`、`prd_refs` 与 `repair_merge_provenance`、谁开的单（`tickets.requester_session_id`）与回执的消息 id（`notices.message_id`）、现在谁负责收尾（`tickets.owner_session_id`，配套 `take_over_ticket` / `report_notice_failure`）、合并记录的出处四列（`merges.source` / `verified_by` / `verified_at` / `note`，含 `manual` 与 `backfill` 两档当场核对祖先关系）、两个新操作 `archive_ticket`（第十个终态 `archived`）与 `rename_project`、`review_dispatched`、三档验收（`pass` / `unverified` / `fail`）、`planned` 允许空条件，都跟工作区一致，`python kit/tools/auto_merge.py --list` 读同一个库不再报 `SCHEMA_MISMATCH`。工具的缺口也补齐了：`next_action`（含池子报告那一档 `fix_pool`：宽限期内不催、退避 2h→6h→24h、报到第 3 轮升级）、`pool_report`（点名之后落一笔台账）、`check_eol`（行尾自检）、`receipt_payload`、`handover_owner`、`coordinator_state`、`archive_legacy`、`backfill_merges` 与 `tools/merge-projects.json`（按项目配测试命令）都在，`work_gate` 有池子年龄线（`PLANNED_MAX_DAYS`）与收尾包改动的背书判据，`close_gate` 按「每条」判第 5 节的落点，`docs/无人值守派单.md`、`docs/schema-shift.md`、`docs/unmerged-exemptions.md`（与 `.json`）也随包，`docs/protocol.md` 整份是工作区那一份（操作表与表下面各节一起搬，只额外保留套件的 `{{WORKSPACE}}` 占位、`INPUT_UNREADABLE` 那段、schema 17 命令面的说明，以及「发布类工单的提交落在哪里」那一节——最后这一节写的是套件自己的合并与发版顺序，工作区那份还没有）。下面五条是**刻意留着的不一致**：
+引擎与工具已经同步到工作区当前的状态（中心库 schema 17）：迁移 9–17、发号（`projects.next_number`）、`planned` 与依赖边、车次（`batches`）、提交时的冲突预演、`criteria_version`、`prd_refs` 与 `repair_merge_provenance`、谁开的单（`tickets.requester_session_id`）与回执的消息 id（`notices.message_id`）、现在谁负责收尾（`tickets.owner_session_id`，配套 `take_over_ticket` / `report_notice_failure`）、合并记录的出处四列（`merges.source` / `verified_by` / `verified_at` / `note`，含 `manual` 与 `backfill` 两档当场核对祖先关系）、两个新操作 `archive_ticket`（第十个终态 `archived`）与 `rename_project`、`review_dispatched`、三档验收（`pass` / `unverified` / `fail`）、`planned` 允许空条件，都跟工作区一致，`python kit/tools/auto_merge.py --list` 读同一个库不再报 `SCHEMA_MISMATCH`。工具的缺口也补齐了：`next_action`（含池子报告那一档 `fix_pool`：宽限期内不催、退避 2h→6h→24h、报到第 3 轮升级）、`pool_report`（点名之后落一笔台账）、`check_eol`（行尾自检）、`receipt_payload`、`handover_owner`、`coordinator_state`、`archive_legacy`、`backfill_merges` 与 `tools/merge-projects.json`（按项目配测试命令）都在，`work_gate` 有池子年龄线（`PLANNED_MAX_DAYS`）与收尾包改动的背书判据，`close_gate` 按「每条」判第 5 节的落点，`docs/brief-template.md`、`docs/briefs.md` 与 `brief_gate.py`（六节方案简报闸门）、`question_payload.py`（发给 owner 的回问 `send_to_session` 入参）、`start_ticket.py --brief` 与 `dispatch_payload.py --brief` 的简报注入也都在，`docs/无人值守派单.md`、`docs/schema-shift.md`、`docs/unmerged-exemptions.md`（与 `.json`）也随包，`docs/protocol.md` 整份是工作区那一份（操作表与表下面各节一起搬，只额外保留套件的 `{{WORKSPACE}}` 占位、`INPUT_UNREADABLE` 那段、schema 17 命令面的说明，以及「发布类工单的提交落在哪里」那一节——最后这一节写的是套件自己的合并与发版顺序，工作区那份还没有）。下面五条是**刻意留着的不一致**：
 
 1. **PRD 正文只同步了一部分。** 包里现在有 `kit/PRD/PRD-001-工作区使用与工单体系.md` 与 `PRD-010`~`PRD-015` 六份正文（路径与示例已改成套件视角，`kit/PRD/` 下搜不到上游那台机器的本机路径，逐行清单见 `CHANGELOG.md` 的「公开仓库里剩下的本机路径」）。`PRD-002`~`PRD-009` 是这套工具自己的设计史，正文在 `design/PRD/` 下，不进 `kit/PRD/`；引擎注释里出现这些编号时指的是那一份。与工作区仍有一处差别：`PRD-015` 里两条复算命令原来指向工作区的历史轮次表与收尾包，套件不带这些文件，所以那两处写成了「原工作区的第 N 行」而不是可点的 `文件:行号`——否则 `ref_gate` 会把它们当成断链。
 2. **`auto_merge.py` 的测试命令按三层解，比工作区多一层。** 顺序是 `tools/merge-projects.json`（工作区侧一张表）→ 目标仓库自己的 `.agents/ticket-config.json`（`tools/add_project.py` 写的那一份，套件保留了这个入口）→ 缺省的 `python tools/run_tests.py`；三层都没有才报 `NO_TEST_COMMAND`。工作区只有前两层里的第一层。写记录前那道 schema 闸门也在，且**认两个位置**——`task_center/db.py` 与 `kit/task_center/db.py` 都算，因为套件的引擎住在 `kit/` 下，只按仓库根找会让闸门在这个仓库上永远静默跳过（AWK-101 就是这样把 schema 从 9 推到 13 而闸门没响）。
@@ -364,7 +368,7 @@ ai-workspace/
 └── .githooks/             # commit 钩子
 ```
 
-技能同时装在 `~/.agents/skills`，所以在任何项目里都能被 agent 读到；`v0.7.0` 共 29 个：
+技能同时装在 `~/.agents/skills`，所以在任何项目里都能被 agent 读到；`v0.7.1` 共 29 个：
 
 - **工作区技能（7）**：`prd-authoring`、`pdsa-workflow`、`ticket-dispatch`、`plan-gate`、`skill-routing`、`shared-resource-identity`、`bootstrap-workspace`
 - **通用技能（22）**：`brainstorming`、`writing-plans`、`executing-plans`、`test-driven-development`、
@@ -445,7 +449,7 @@ python tools/schedule_plan.py --workspace /path/to/你的工作区 --json  # 交
 
 ### 插件：装、启动、它会报出五步计划
 
-仓库里的 `dist/ai-workspace-kit-0.7.0.cindy` 是已经打好的包；`python tools/test_plugin_pack.py` 会拆开验：清单、`main.js`、真实图标（1024×1024 PNG）都在包里，图标与清单跟源码一致。
+仓库里的 `dist/ai-workspace-kit-0.7.1.cindy` 是已经打好的包；`python tools/test_plugin_pack.py` 会拆开验：清单、`main.js`、真实图标（1024×1024 PNG）都在包里，图标与清单跟源码一致。
 
 1. **装** —— 在 Cindy 侧边栏「插件」里导入本地包，选中这个文件，确认。**这一步必须由人点**：导入会把插件写进用户目录并启用，Agent 不代点，也不在你没看权限清单时替你确认。装上是本地开发副本，不经过市场审核。
 2. **启动** —— 在任意会话里敲 `$ai-workspace <你的工作区绝对路径>`，或者说「把这条路径加成项目、开一个协调会话」。它会调 `bootstrap`。
@@ -483,7 +487,7 @@ python uninstall.py --skills                            # 只移除本套件的�
 ```bash
 python maintainer/sync_from_origin.py        # 1. 同步，把绝对路径换成 {{WORKSPACE}}
 python maintainer/redact_for_public.py       # 2. 清掉同步带进来的用户名、会话 id 与上游业务专名
-python verify/verify_install.py              # 3. 临时目录里真装一遍，23 项全过再发版
+python verify/verify_install.py              # 3. 临时目录里真装一遍，24 项全过再发版
 ```
 
 第 2 步不能省：`kit/tests/fixtures` 有意原样复制，同步会带入真实用户名与会话 id；`redact_for_public.py --check` 可单独做发布前检查。`README`、`install.py`、`uninstall.py`、`kit/AGENTS.md`、`kit/PRD/`、`docs/*.md` 是人工维护件，同步不会覆盖；发版时升 `VERSION` 并写 `CHANGELOG.md`。

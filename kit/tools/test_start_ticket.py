@@ -52,6 +52,35 @@ PRD_CONTENT = """# PRD-001：测试用需求文档
 正文里顺带提到 PRD-001#AC19 不算定义行。
 """
 
+BRIEF_CONTENT = """# 方案简报：启动注入测试
+
+## 1. 用户原话与真实目标
+
+启动目标：start_ticket 传 --brief 时打印简报路径与两节原文。
+
+## 2. 现状事实与证据
+
+现状：start_ticket 目前只打印 criteria 与 prd_refs。
+
+## 3. 备选方案与取舍
+
+选方案 A：在绑定前校验并打印。
+
+## 4. 边界与不做什么、风险
+
+边界：不改库与工作树规则。
+
+## 5. 执行包与顺序
+
+| 包名 | 对应结果与成功判据 | 写域 | 依赖 |
+| --- | --- | --- | --- |
+| E1 | 输出含路径与 §1/§5 | tools/start_ticket.py | 无 |
+
+## 6. 未决与默认值
+
+默认：不传 --brief 时行为不变。
+"""
+
 CRITERIA = [
     {"id": "C1", "text": "命令：`python tools/test_start_ticket.py` 退出 0 且输出含 OK"},
     {"id": "C2", "text": "判断类：当前尝试已绑定到传入 session；反例：跳过 bind 仍返回 0"},
@@ -128,13 +157,15 @@ class Fixture(unittest.TestCase):
 
     # ---- 观察与断言
 
-    def run_start(self, session_id=EXECUTOR, db_path=None):
+    def run_start(self, session_id=EXECUTOR, db_path=None, brief_path=None):
         out, err = io.StringIO(), io.StringIO()
         argv = [
             "--ticket", self.ticket_id,
             "--session-id", session_id,
             "--db", str(db_path or self.db_path),
         ]
+        if brief_path is not None:
+            argv += ["--brief", str(brief_path)]
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = start_ticket.main(argv)
         return code, out.getvalue(), err.getvalue()
@@ -236,6 +267,10 @@ class StartSuccess(Fixture):
         self.assertIn("② 绑定会话", out)
         self.assertIn("③ 工作树", out)
         self.assertIn("④ criteria", out)
+        self.assertIn("回问提示：", out)
+        self.assertIn("send_to_session", out)
+        self.assertIn("ask_ticket", out)
+        self.assertIn("running", out)
 
     def test_repeat_run_is_idempotent(self):
         ticket_id, _, project = self.make_ticket(git=True)
@@ -271,6 +306,81 @@ class StartSuccess(Fixture):
         self.assertIn("复用已有工作树", out)
         _, attempt = self.db_state()
         self.assertEqual(EXECUTOR, attempt["session_id"])
+
+
+class BriefOption(Fixture):
+    def test_brief_prints_path_and_sections_one_and_five(self):
+        ticket_id, _, _ = self.make_ticket(git=True)
+        brief = self.root / "brief.md"
+        brief.write_text(BRIEF_CONTENT, encoding="utf-8")
+        code, out, err = self.run_start(EXECUTOR, brief_path=brief)
+        self.assertEqual(0, code, f"stdout={out}\nstderr={err}")
+        self.assertIn(f"方案简报：{brief}", out)
+        self.assertIn("## 1. 用户原话与真实目标", out)
+        self.assertIn("启动目标：start_ticket 传 --brief 时打印简报路径与两节原文。", out)
+        self.assertIn("## 5. 执行包与顺序", out)
+        self.assertIn("| E1 | 输出含路径与 §1/§5 | tools/start_ticket.py | 无 |", out)
+        ticket, attempt = self.db_state()
+        self.assertEqual("running", ticket["state"])
+        self.assertEqual(EXECUTOR, attempt["session_id"])
+
+    def test_missing_brief_refuses_before_bind_and_creates_no_worktree(self):
+        ticket_id, _, project = self.make_ticket(git=True)
+        before = self.snapshot()
+        missing = self.root / "missing-brief.md"
+        code, out, err = self.run_start(EXECUTOR, brief_path=missing)
+        self.assertNotEqual(0, code)
+        self.assertIn("missing-brief.md", out + err)
+        self.assertIn("已核对工单，未绑定", out + err)
+        self.assertEqual(before, self.snapshot(), "brief 不合格时库不应有任何改动")
+        self.assertFalse((project / ".worktrees" / ticket_id).exists())
+
+    def test_bad_brief_refuses_before_bind_and_leaves_state(self):
+        ticket_id, _, project = self.make_ticket(git=True)
+        brief = self.root / "brief.md"
+        brief.write_text(BRIEF_CONTENT.replace(
+            "| 包名 | 对应结果与成功判据 | 写域 | 依赖 |\n"
+            "| --- | --- | --- | --- |\n"
+            "| E1 | 输出含路径与 §1/§5 | tools/start_ticket.py | 无 |",
+            "这一节只写说明，没有四栏执行包。",
+        ), encoding="utf-8")
+        before = self.snapshot()
+        code, out, err = self.run_start(EXECUTOR, brief_path=brief)
+        self.assertNotEqual(0, code)
+        self.assertIn("不合格", out + err)
+        self.assertIn("执行包与顺序", out + err)
+        self.assertEqual(before, self.snapshot(), "brief 不合格时库不应有任何改动")
+        self.assertFalse((project / ".worktrees" / ticket_id).exists())
+
+
+class ReturnHint(Fixture):
+    def test_output_includes_owner_and_return_hint(self):
+        ticket_id, _, _ = self.make_ticket(git=True)
+        code, out, err = self.run_start(EXECUTOR)
+        self.assertEqual(0, code, f"stdout={out}\nstderr={err}")
+        hint_lines = [line for line in out.splitlines() if line.startswith("回问提示：")]
+        self.assertEqual(1, len(hint_lines), out)
+        hint = hint_lines[0]
+        self.assertIn(COORDINATOR, hint)
+        self.assertIn("send_to_session", hint)
+        self.assertIn("ask_ticket", hint)
+        self.assertIn("answer_ticket", hint)
+        self.assertIn("running", hint)
+
+    def test_failed_start_does_not_print_hint_or_change_state(self):
+        ticket_id, attempt_id, project = self.make_ticket(git=True)
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            conn.execute("UPDATE tickets SET state='awaiting_review' WHERE id=?", (ticket_id,))
+            conn.commit()
+        finally:
+            conn.close()
+        before = self.snapshot()
+        code, out, err = self.run_start(EXECUTOR)
+        self.assertNotEqual(0, code)
+        self.assertNotIn("回问提示：", out)
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse((project / ".worktrees" / ticket_id).exists())
 
 
 class Refusals(Fixture):

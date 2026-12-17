@@ -7,6 +7,7 @@
 四步收敛成一条命令（PRD-001 v0.13 §9d / AC19）：
 
     python {{WORKSPACE}}/tools/start_ticket.py --ticket AW-196 --session-id <执行会话自取 id>
+    python {{WORKSPACE}}/tools/start_ticket.py --ticket AW-196 --session-id <自取 id> --brief <brief.md>
 
 一次调用按顺序完成四步，输出里写清做到哪一步：
 
@@ -290,7 +291,7 @@ def _bind(db_path, ticket, attempt, project_root, session_id, progress):
     return result.get("result") or {}
 
 
-def run(db_path, ticket_id, session_id, emit):
+def run(db_path, ticket_id, session_id, emit, brief_path=None):
     """执行四步；每一步完成时用 emit 打印一行，失败抛 StartError。"""
     progress = "尚未开始"
     emit(f"[start_ticket] 工单 {ticket_id}，session_id={session_id}")
@@ -330,6 +331,10 @@ def run(db_path, ticket_id, session_id, emit):
     prd_path, version_line, prd_entries = _prd_refs_of(
         ticket, project_root, "已核对工单，未绑定"
     )
+    try:
+        brief = dispatch_payload.load_brief(brief_path)
+    except PayloadError as exc:
+        raise StartError("BRIEF_INVALID", str(exc), "已核对工单，未绑定") from exc
     worktree = _preflight_worktree(project_root, ticket_id, "已核对工单，未绑定")
     emit(
         f"① 已核对工单：{ticket_id}（工单状态={ticket['state']}，当前尝试 {attempt['id']} "
@@ -379,6 +384,21 @@ def run(db_path, ticket_id, session_id, emit):
             emit(body)
     else:
         emit("prd_refs：（无）")
+    if brief is not None:
+        emit(f"方案简报：{brief['display_path']}")
+        for name in ("用户原话与真实目标", "执行包与顺序"):
+            block = brief["sections"][name]
+            emit(block["heading"])
+            emit(block["body"])
+    owner = (ticket.get("owner_session_id") or "").strip()
+    if not owner:
+        owner = (attempt.get("coordinator_session_id") or "").strip() or "（工单未记录 owner）"
+    emit(
+        f"回问提示：遇到实质歧义先读 brief/PRD/代码仍不能定，用 send_to_session 给 owner 母会话 "
+        f"{owner} 发消息回问（写清工单号、问题、2–4 个选项与后果、已查事实/文件行、建议默认与影响），"
+        f"然后结束本轮；工单保持 running。`ask_ticket` 仅可选记录，"
+        f"只在需要置 blocked 且 owner 能 `answer_ticket` 时用。"
+    )
     emit(f"回执命令：python {RECEIPT_COMMAND} --ticket {ticket_id}")
     emit("完成：四步均已执行。")
     return 0
@@ -399,6 +419,10 @@ def main(argv=None):
     parser.add_argument(
         "--db", default=None, help="中心库路径（默认主检出那份；在 .worktrees/<单号>/ 里跑也能找到）"
     )
+    parser.add_argument(
+        "--brief", default=None,
+        help="方案简报文件；校验合格后打印简报路径与 §1/§5 原文",
+    )
     args = parser.parse_args(argv)
 
     if not args.session_id.strip():
@@ -407,7 +431,7 @@ def main(argv=None):
 
     db_path = Path(args.db) if args.db else default_ticket_db()
     try:
-        return run(db_path, args.ticket, args.session_id.strip(), print)
+        return run(db_path, args.ticket, args.session_id.strip(), print, args.brief)
     except StartError as exc:
         print(f"进度：{exc.progress}")
         print(f"错误：{exc.message}", file=sys.stderr)
