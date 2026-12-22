@@ -95,6 +95,12 @@ KEEP_AS_IS = {
         "同步把回执命令里的原工作区路径换成 {{WORKSPACE}} 占位符后，未安装的套件源码下输出是字面量占位符；断言按字面量写",
     "kit/tools/test_brief_gate.py":
         "套件仓库不发原工作区的 .data/untracked 简报：dogfood 用例按前提不成立写明原因与补法后 skip；原工作区那份直接断言简报存在",
+    "kit/tools/delivery_verification.py":
+        "f-string 里的 {{WORKSPACE}} 占位符走 WORKSPACE_HINT 常量，避免花括号转义后输出成单花括号；原工作区是绝对路径没有这层适配",
+    "kit/tools/test_verify_delivery.py":
+        "测试夹具路径用 D:/ws、D:/home/demo 这类公开绝对路径（保留 {{WORKSPACE}}/tools/ 命令占位符）；同步改写字面量会让绝对路径识别断掉",
+    "kit/tools/test_dispatch_ledger.py":
+        "测试夹具路径用 D:/ws、D:/home/demo 这类公开绝对路径；同步改写字面量会让绝对路径识别断掉",
 }
 
 

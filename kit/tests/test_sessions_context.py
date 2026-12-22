@@ -157,9 +157,10 @@ class MigrationTest(unittest.TestCase):
                          "'回执','2026-11-01','coord-1','queued',NULL)")
             conn.execute("ALTER TABLE tickets DROP COLUMN requester_session_id")
             conn.execute("ALTER TABLE tickets DROP COLUMN owner_session_id")
-            # 17 才加的 prd_refs 也要去掉，否则 16->17 再加同一列会撞 duplicate column。
+            # 17 才加的 prd_refs 与 18 才加的 attempts.executor_device 也要去掉，否则迁移会撞 duplicate column。
             conn.execute("ALTER TABLE tickets DROP COLUMN prd_refs")
             conn.execute("ALTER TABLE notices DROP COLUMN message_id")
+            conn.execute("ALTER TABLE attempts DROP COLUMN executor_device")
             # 16 才加的 merges 四列也要去掉，否则这个夹具不是真正的 v13 形状。
             for column in ("source", "verified_by", "verified_at", "note"):
                 conn.execute(f"ALTER TABLE merges DROP COLUMN {column}")

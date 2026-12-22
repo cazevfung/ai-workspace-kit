@@ -18,6 +18,10 @@
     "cutout-lab": {
       "test_command": "python -m pytest tests -q",
       "note": "抠图实验室的测试入口就是 D:/cutout-lab/README.md 里那条，一字不差；它没有本工作区的 tools/run_tests.py，不登记就会在第 5 步报 NO_TEST_COMMAND（CL-006 / CL-008 现场）。干净检出里那三条依赖 gitignored 采集缓存的用例会 skip，这是 CL-008 定的。"
+    },
+    "heartopia-video": {
+      "test_command": "python -c \"import os,subprocess,sys; os.environ['PYTHONUTF8']='1'; sys.exit(subprocess.call([sys.executable,'-m','unittest','discover','-s','tests','-v']))\"",
+      "note": "heartopia-video 没有本工作区的 tools/run_tests.py，测试入口是它自己的 tests/；这条命令自带 UTF-8 环境（os.environ['PYTHONUTF8']='1'），不依赖父 shell 的编码设置。不登记就会在合并第 5 步报 NO_TEST_COMMAND（HV-001 现场）。"
     }
   }
 }

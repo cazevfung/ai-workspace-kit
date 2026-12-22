@@ -30,6 +30,10 @@ FIELDS = {
     # 显示名可改，身份不动（AW-115）：`projects.name` 是给人看的名字，写错了得能改；
     # `changed_by` 是可选的执行会话标识（自报），只进事件与回执，不参与任何判定。
     "rename_project": {"project_id", "name", "changed_by"},
+    # 项目归档（AW-234）：归档态记在 events 的 `archive_project` 回执里，不新增列也不改
+    # schema——这样旧项目在真正归档时不会把还没合入新代码的 master 挡在 SCHEMA_MISMATCH。
+    # 归档之后不再接受新工单，也不允许再领取它名下的工单；历史工单与查询照常可读。
+    "archive_project": {"project_id", "reason"},
     "list_projects": set(),
     "create_ticket": {"project_id", "ticket_id", "title", "deliverable", "prd_path", "criteria", "root",
                       "state", "blocked_by", "related", "rides_with", "requester_session_id", "prd_refs"},
@@ -38,7 +42,7 @@ FIELDS = {
     "events": {"project_id", "ticket_id", "limit", "offset"},
     "claim_ticket": {"project_id", "ticket_id", "expected_revision", "coordinator_session_id",
                      "coordinator_workdir", "allow_parallel", "parallel_reason", "parallel_scope"},
-    "bind_session": {"project_id", "ticket_id", "attempt_id", "session_id", "project_root"},
+    "bind_session": {"project_id", "ticket_id", "attempt_id", "session_id", "project_root", "device"},
     "submit_result": {"project_id", "ticket_id", "attempt_id", "session_id", "summary", "artifacts", "evidence", "risks",
                       "head_sha", "base_sha", "repo_kind"},
     "recover_ticket": {"project_id", "ticket_id", "attempt_id", "expected_revision", "reason"},
@@ -198,7 +202,7 @@ def judgeable(cid, value):
                   f"or start the text with {JUDGEMENT_CLASS} and include {COUNTEREXAMPLE}; nothing was written")
 
 
-def criteria(data, state=None):
+def criteria(data, state=None, root=None):
     """条件列表：`planned` 可以一条都没有，其余状态至少一条（AW-109）。
 
     `state` 不传时按「必须有条件」判：调用方不愿意说自己在哪个状态，就不给它放宽的
@@ -222,11 +226,11 @@ def criteria(data, state=None):
         text(item, "text")
         require(cid not in ids, "INVALID_INPUT", "Criterion ids must be unique")
         ids.add(cid)
-    # 形状单独走第二遍：结构错误（缺字段、空文本、id 重复）先报完，才不会把
-    # 「字段写错了」报成「条件写不成样子」——那个错误码只说一件事。
-    # 只判这次传进来的值：库里已有的行不重判（PRD-013 R1、D1）。
+    # 先对整批跑完形状与 judgeable，再跑 R11 反处方；只判本次传值不重判旧行。
     for item in value:
         judgeable(item["id"], item["text"])
+    for item in value:
+        prescriptive(item["id"], item["text"], root, item["text"].strip().startswith(JUDGEMENT_CLASS) and COUNTEREXAMPLE in item["text"])
     return value
 
 
@@ -608,6 +612,34 @@ class Center:
         require(row is not None, "NOT_FOUND", "Project does not exist")
         return row
 
+    def _project_archives(self, conn):
+        """从 `archive_project` 成功事件里还原每个项目的归档态（后写的覆盖先写的）。
+
+        为什么用事件而不是新列：与 `record_pool_report` / `review_dispatched` 同一手法，
+        省一次 schema 迁移；归档发生在旧项目上时，master 上的旧代码仍能照常读库。
+        只认带 `result` 的事件；被拒绝的调用留下的 `{"rejected": ...}` 不算归档。
+        """
+        archived = {}
+        rows = conn.execute(
+            "SELECT detail, created_at FROM events WHERE operation='archive_project' ORDER BY id")
+        for row in rows:
+            try:
+                detail = json.loads(row["detail"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(detail, dict) or "rejected" in detail:
+                continue
+            result = detail.get("result")
+            if not isinstance(result, dict):
+                continue
+            pid = result.get("project_id")
+            if isinstance(pid, str):
+                archived[pid] = {
+                    "archived_at": result.get("archived_at") or row["created_at"],
+                    "archive_reason": result.get("reason", ""),
+                }
+        return archived
+
     def _ticket(self, conn, data):
         row = conn.execute("SELECT * FROM tickets WHERE id=?", (text(data, "ticket_id", 200),)).fetchone()
         require(row is not None, "NOT_FOUND", "Ticket does not exist")
@@ -659,7 +691,19 @@ class Center:
 
     def _list_projects(self, conn, data):
         rows = conn.execute("SELECT id, name, root FROM projects ORDER BY id")
-        return {"items": [{"project_id": row["id"], "name": row["name"], "root": row["root"]} for row in rows]}
+        archived = self._project_archives(conn)
+        items = []
+        for row in rows:
+            state = archived.get(row["id"])
+            items.append({
+                "project_id": row["id"],
+                "name": row["name"],
+                "root": row["root"],
+                "archived": state is not None,
+                "archived_at": state["archived_at"] if state else None,
+                "archive_reason": state["archive_reason"] if state else None,
+            })
+        return {"items": items}
 
     def _unregister_project(self, conn, data):
         # 全局化之后每个会话都能登记项目，误登记必须能撤回；但有工单时不能撤，
@@ -692,14 +736,39 @@ class Center:
         return {"project_id": project["id"], "old_name": project["name"], "name": name,
                 "root": project["root"], "changed_by": changed_by}
 
+    def _archive_project(self, conn, data):
+        """把一个项目标为已归档：之后 `create_ticket` 与 `claim_ticket` 一律拒绝。
+
+        归档不是撤销：项目记录、名下历史工单、提交与合并记录一条不删、照常可读，只是不再接新单。
+        同一条 `archive_project` 的成功事件就是归档台账（`_project_archives` 读它），
+        所以不需要新列与新 schema 版本；重复归档报 ALREADY_ARCHIVED 且不改任何内容。
+        """
+        project = self._project(conn, text(data, "project_id", 200))
+        reason = text(data, "reason", 500)
+        state = self._project_archives(conn).get(project["id"])
+        require(state is None, "ALREADY_ARCHIVED",
+                f"Project {project['id']} was already archived at {state and state['archived_at']} "
+                f"({state and state['archive_reason']}); nothing was changed")
+        archived_at = now()
+        return {"project_id": project["id"], "name": project["name"], "root": project["root"],
+                "archived": True, "archived_at": archived_at, "reason": reason}
+
     def _ticket_root(self, conn, pid, raw_root):
         """开单时的项目归属：列表即范围、登记只是记账。
 
         已登记的项目照常用；未登记但给了 root 就顺手记一行再开单，名字取目录名；
         已登记又给了不一致的 root 报 ROOT_MISMATCH 且不动原记录——root 是身份，不是可以随手改的字段。
+        已归档的项目不再接受新工单（PROJECT_ARCHIVED）；它的 root 也不能借道别的标签开新单。
         """
         row = conn.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        archived = self._project_archives(conn)
         if row is not None:
+            state = archived.get(row["id"])
+            if state is not None:
+                raise Problem(
+                    "PROJECT_ARCHIVED",
+                    f"Project {pid} was archived at {state['archived_at']} ({state['archive_reason']}); "
+                    "it accepts no new tickets — create this ticket in the project it was merged into")
             if raw_root is None:
                 return row["root"]
             root = project_root(raw_root)
@@ -713,9 +782,33 @@ class Center:
         root = project_root(raw_root)
         owner = conn.execute("SELECT * FROM projects WHERE root=?", (root,)).fetchone()
         if owner is not None:
+            state = archived.get(owner["id"])
+            if state is not None:
+                raise Problem(
+                    "PROJECT_ARCHIVED",
+                    f"Root {root} belongs to archived project {owner['id']} "
+                    f"(archived at {state['archived_at']}: {state['archive_reason']}); "
+                    "it accepts no new tickets")
             raise Problem("ROOT_MISMATCH",
                           f"Root {root} is already registered as project {owner['id']}; "
                           "root is identity and project_id is a label, so use that project_id or unregister it first")
+        # 旧登记的 root 可能留着未解析的 junction 路径或大小写差异（例如 d:\\notice-cards 与
+        # 解析后的 d:\\heartopia-graphics\\notice-cards）；按解析后的路径再看一眼已归档项目的根，
+        # 别让已归档项目的目录换个写法就被当成全新 root 自动登记。
+        for candidate in conn.execute("SELECT id, root FROM projects"):
+            state = archived.get(candidate["id"])
+            if state is None:
+                continue
+            try:
+                same = os.path.normcase(str(Path(candidate["root"]).resolve())) == root
+            except OSError:
+                continue
+            if same:
+                raise Problem(
+                    "PROJECT_ARCHIVED",
+                    f"Root {root} resolves to archived project {candidate['id']} "
+                    f"(archived at {state['archived_at']}: {state['archive_reason']}); "
+                    "it accepts no new tickets")
         name = Path(root).name or pid
         conn.execute("INSERT INTO projects(id,name,root) VALUES (?,?,?)", (pid, name, root))
         return root
@@ -730,7 +823,7 @@ class Center:
         state = text(data, "state", 20) if "state" in data else "ready"
         require(state in CREATABLE_STATES, "INVALID_INPUT",
                 "state must be planned or ready; 其余状态只能由状态机走出来，不能建单时写死")
-        title, checks = text(data, "title", 500), criteria(data, state)
+        title, checks = text(data, "title", 500), criteria(data, state, root=root)
         # 交付物主题不是可选备注：只约束验收条件、不约束成果主题时，成果会合规地跑偏。
         deliverable = text(data, "deliverable", 500)
         # 只校 PRD 路径存在，不算摘要也不存它（PRD-014 R2.1）：依据在 claim 那一刻才定格。
@@ -940,6 +1033,11 @@ class Center:
         # 闸门写在这里而不是抽成一个函数，是因为要读的人在第一眼就问「这张单能不能领」，
         # 不该先跳一次定义；三处的判据同一句、断语同一句（`cancelled_message`）。
         require(ticket["state"] != "cancelled", "TICKET_CANCELLED", cancelled_message(ticket, "claim_ticket"))
+        # 已归档项目不再接新单，也不许领取名下旧单（排在 revision 之前：归档是一条不会因重读而消失的事实）。
+        archived = self._project_archives(conn).get(ticket["project_id"])
+        require(archived is None, "PROJECT_ARCHIVED",
+                f"Project {ticket['project_id']} was archived at {archived and archived['archived_at']} "
+                f"({archived and archived['archive_reason']}); {ticket['id']} cannot be claimed")
         self._expected_revision(ticket, data)
         require(ticket["state"] in CLAIMABLE_STATES, "INVALID_STATE",
                 "Ticket is not ready to be claimed (planned, ready and rework can be claimed)")
@@ -1067,14 +1165,14 @@ class Center:
         ticket, attempt = self._active(conn, data)
         require(ticket["state"] == "dispatching", "INVALID_STATE", "Attempt is not awaiting a session binding")
         # 协调会话不能执行自己派发的工单；拒绝必须发生在任何写入之前，工单停在 dispatching。
-        session = text(data, "session_id", 500)
+        session, device = split_device_session(data)
         require(session != attempt["coordinator_session_id"], "SELF_DISPATCH",
                 "The coordinator that claimed this ticket cannot execute it; open a separate session")
         project = self._unchanged_prd(conn, ticket, attempt)
         require(project_root(data.get("project_root")) == project["root"], "PROJECT_MISMATCH", "Session project directory does not match the registered project")
-        conn.execute("UPDATE attempts SET session_id=?,state='running' WHERE id=?", (session, attempt["id"]))
+        conn.execute("UPDATE attempts SET session_id=?,executor_device=?,state='running' WHERE id=?", (session, device, attempt["id"]))
         conn.execute("UPDATE tickets SET state='running' WHERE id=?", (ticket["id"],))
-        return {"attempt_id": attempt["id"], "session_id": session,
+        return {"attempt_id": attempt["id"], "session_id": session, "device": device,
                 "coordinator_session_id": attempt["coordinator_session_id"],
                 "state": "running", "host_identity_verified": False}
 
@@ -1505,6 +1603,7 @@ class Center:
         # `criteria=[]`——它谁都领不走（claim 报 CRITERIA_NOT_JUDGEABLE），
         # docs/protocol.md 那句「`ready` / `rework` / 在飞的单必须至少 1 项」也就成了假话。
         # 池子里的单仍然可以反复改描述而条件照旧空着（落点仍是 planned）。
+        project = self._project(conn, ticket["project_id"])
         reason = text(data, "reason")
         landing_state = "ready" if restarting else ticket["state"]
         # 「没传 criteria」与「传了空列表」不是一件事（AWK-128）：`criteria` 在 payload
@@ -1515,7 +1614,7 @@ class Center:
         # 没了只能从 events 里重抄，而 planned 的空条件不被任何闸门拦，损失是静默的。
         # 所以这里按**键在不在**分岔，与 deliverable 的「不传则保留」同一口径。
         if "criteria" in data:
-            checks = criteria(data, landing_state)
+            checks = criteria(data, landing_state, root=project["root"])
         else:
             checks = json.loads(ticket["criteria"])
             # 保留原值不等于放宽下限：落点不是 planned 时原值也至少要有一条，
@@ -1530,7 +1629,6 @@ class Center:
         if "deliverable" in data:
             deliverable = text(data, "deliverable", 500)
         previous_state = ticket["state"]
-        project = self._project(conn, ticket["project_id"])
         prd = fingerprint(project["root"], text(data, "prd_path"))
         if "prd_refs" in data:
             validated_refs = validate_prd_refs(data["prd_refs"], prd["path"], project["root"])
@@ -2199,3 +2297,104 @@ def validate_prd_refs(value, prd_path, root):
             fail(f"{item} is not defined in {prd_path} "
                  f"(expected a Markdown table row | {entry} | or a level 2-4 heading {entry})")
     return list(value)
+
+
+def device_id(data, key="device"):
+    """执行设备标识：非空、无空白、不超过 128 字；原样入库，不做形状猜测。"""
+    value = data.get(key)
+    require(isinstance(value, str) and bool(value.strip()) and len(value) <= 128
+            and not any(character.isspace() for character in value),
+            "INVALID_INPUT", f"{key} must be a nonempty device id without whitespace (at most 128 characters)")
+    return value.strip()
+
+
+def split_device_session(data):
+    """把 `deviceId::sessionId` 拆成（裸 session_id，deviceId），或读取显式的 device 参数。
+
+    库里 `attempts.session_id` 只存裸 session id、设备记在 `attempts.executor_device`；
+    这样 `sessions_for` 才能拼出 `cindy://session/<sessionId>?device=<deviceId>`，不会把
+    `deviceId::` 拼进链接路径。旧调用方只传裸 session_id 且不传 device 时行为不变（device=NULL）。
+    """
+    raw = text(data, "session_id", 500)
+    device = device_id(data) if "device" in data else None
+    if "::" in raw:
+        prefix, _, rest = raw.partition("::")
+        require(bool(prefix) and bool(rest) and "::" not in rest, "INVALID_INPUT",
+                "session_id must be a bare session id or <deviceId>::<sessionId>")
+        if device is not None:
+            require(device == prefix, "INVALID_INPUT",
+                    "device does not match the deviceId prefix of session_id")
+        device = prefix
+        raw = rest
+    return raw, device
+
+
+# 判据反处方闸门（PRD-013 R11 / PRD-001 §20）：只拦两类窄模式，其余放行。
+# 1) 引用了开单时不存在的新测试文件路径（tests/ 或 tools/test_ 下的 .py/.mjs/.js）；
+# 2) 工艺计数，如「至少 N 条反向注入」这类条数要求。
+TEST_PATH = re.compile(r"[^\s`\"'，。；、（）()\[\]{}<>|]+\.(?:py|mjs|js)\b")
+CRAFT_COUNT = re.compile(
+    r"(?:至少|不少于|最少)\s*\d+\s*(?:条|个|项|份)?\s*(?:反向注入|反向用例|反向测试|反向场景)"
+    r"|(?:反向注入|反向用例|反向测试|反向场景)\s*(?:至少|不少于|最少)?\s*\d+\s*(?:条|个|项|份)"
+    r"|\d+\s*(?:条|个|项)\s*(?:反向注入|反向用例|反向测试|反向场景)")
+
+
+def _is_test_path(norm):
+    """路径（已按正斜杠归一）是否落在 tests/ 或 tools/test_ 下（含嵌套与绝对路径）。"""
+    parts = [part for part in norm.split("/") if part not in ("", ".")]
+    for index, part in enumerate(parts[:-1]):
+        if part == "tests":
+            return True
+        if part == "tools" and parts[index + 1].startswith("test_"):
+            return True
+    return False
+
+
+def missing_test_paths(value, root):
+    """判据里点到、但此刻不存在的测试文件路径（PRD-013 R11）。
+
+    识别 `tests/` 或 `tools/test_` 下的 `.py/.mjs/.js`（含 `./` 前缀、绝对路径与
+    嵌套子目录），排除判断类文本里的引用。存在性查两处：项目根，以及本工具所在仓库
+    （工作区）——业务项目的单引用工作区里已有的回归命令不算「要新建的测试文件」；
+    绝对路径直接按该路径查。拿不到项目根只查工具仓库，不猜、不误伤。
+    """
+    roots = [Path(base) for base in (root, Path(__file__).resolve().parent.parent) if base]
+    missing = []
+    for match in TEST_PATH.finditer(value):
+        raw = match.group(0)
+        norm = raw.replace("\\", "/")
+        if not _is_test_path(norm):
+            continue
+        candidate = Path(norm)
+        absolute = candidate.is_absolute() or re.match(r"^[A-Za-z]:/", norm) is not None
+        if absolute:
+            exists = candidate.is_file()
+        else:
+            relative = re.sub(r"^(?:\./)+", "", norm)
+            exists = any((base / relative).is_file() for base in roots)
+        if exists:
+            continue
+        if raw not in missing:
+            missing.append(raw)
+    return missing
+
+
+def prescriptive(cid, value, root=None, judgement=False):
+    """反处方闸门（PRD-013 R11）：判据只写结果与反例，不写新测试文件名或工艺计数。
+
+    `判断类` 且带反例的条目按形状闸门白名单放行路径检查：那是描述判断与反例，
+    不是让人新建测试文件的施工命令（反例里点到路径很常见）；工艺计数仍拦。
+    """
+    missing = [] if judgement else missing_test_paths(value, root)
+    if missing:
+        raise Problem(
+            "CRITERIA_PRESCRIPTIVE",
+            f"Criterion {cid} prescribes a new test file path that does not exist yet at ticket time: "
+            f"{missing[0]}. Criteria state the result and counterexamples, not new test filenames; "
+            "existing regression commands stay allowed; nothing was written")
+    hit = CRAFT_COUNT.search(value)
+    if hit:
+        raise Problem(
+            "CRITERIA_PRESCRIPTIVE",
+            f"Criterion {cid} prescribes a process count ({hit.group(0)}): criteria state the result "
+            "and counterexamples, not counts of test crafts; nothing was written")

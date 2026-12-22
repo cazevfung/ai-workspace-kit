@@ -48,6 +48,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import dispatch_payload  # noqa: E402
+import context_pack  # noqa: E402
+import orchestration  # noqa: E402
 from dispatch_payload import DISPATCHABLE_STATES, PayloadError  # noqa: E402
 from notice_payload import default_ticket_db, read_only  # noqa: E402
 
@@ -291,7 +293,12 @@ def _bind(db_path, ticket, attempt, project_root, session_id, progress):
     return result.get("result") or {}
 
 
-def run(db_path, ticket_id, session_id, emit, brief_path=None):
+def run(db_path, ticket_id, session_id, emit, brief_path=None,
+        context_pack_file=None, mini_pack=False, no_history=False,
+        no_history_reason=None, cross_machine=False, context_pack_url=None,
+        context_pack_summary=None, orchestration_file=None, task_id=None,
+        single_task_declaration=None, orchestration_url=None,
+        orchestration_summary=None):
     """执行四步；每一步完成时用 emit 打印一行，失败抛 StartError。"""
     progress = "尚未开始"
     emit(f"[start_ticket] 工单 {ticket_id}，session_id={session_id}")
@@ -335,6 +342,31 @@ def run(db_path, ticket_id, session_id, emit, brief_path=None):
         brief = dispatch_payload.load_brief(brief_path)
     except PayloadError as exc:
         raise StartError("BRIEF_INVALID", str(exc), "已核对工单，未绑定") from exc
+    try:
+        pack_info = context_pack.validate_options(
+            context_pack=context_pack_file,
+            mini_pack=mini_pack,
+            no_history=no_history,
+            no_history_reason=no_history_reason,
+            cross_machine=cross_machine,
+            context_pack_url=context_pack_url,
+            context_pack_summary=context_pack_summary,
+            require=False,
+        )
+    except context_pack.ContextPackError as exc:
+        raise StartError("CONTEXT_PACK_INVALID", f"CONTEXT_PACK_INVALID：{exc}", "已核对工单，未绑定") from exc
+    try:
+        orch_info = orchestration.validate_options(
+            orchestration_file=orchestration_file,
+            task_id=task_id,
+            single_task_declaration=single_task_declaration,
+            cross_machine=cross_machine,
+            orchestration_url=orchestration_url,
+            orchestration_summary=orchestration_summary,
+            require=False,
+        )
+    except orchestration.OrchestrationError as exc:
+        raise StartError("ORCHESTRATION_INVALID", f"ORCHESTRATION_INVALID：{exc}", "已核对工单，未绑定") from exc
     worktree = _preflight_worktree(project_root, ticket_id, "已核对工单，未绑定")
     emit(
         f"① 已核对工单：{ticket_id}（工单状态={ticket['state']}，当前尝试 {attempt['id']} "
@@ -390,6 +422,48 @@ def run(db_path, ticket_id, session_id, emit, brief_path=None):
             block = brief["sections"][name]
             emit(block["heading"])
             emit(block["body"])
+    if pack_info is None:
+        emit(
+            "⑤ 上下文包：本次未传 --context-pack / --no-history；若本单属于改版 / 重做 / 续做 / "
+            "换方向 / 引用既往尝试或跨会话接续，先读派单消息里的上下文包并在 outline 里复述旧坑与正例；"
+            "纯新任务应在派单时显式声明本单全新、无历史。"
+        )
+    elif pack_info["mode"] == "no_history":
+        emit("⑤ 上下文包：本单全新、无历史")
+        emit(f"无历史声明理由：{pack_info['no_history_reason']}")
+        emit("开工复述要求：确认本单无历史可引用，并在 outline 里写清为什么不需要旧上下文与自己的方法取舍。")
+    else:
+        emit(f"⑤ 上下文包：{pack_info['label']}（{pack_info['path']}）")
+        if pack_info.get("url"):
+            emit(f"上下文包可读地址：{pack_info['url']}")
+        if pack_info.get("summary"):
+            emit(f"上下文包关键摘要：{' '.join(str(pack_info['summary']).split())}")
+        if pack_info.get("cross_machine"):
+            emit(context_pack.CROSS_MACHINE_NOTE)
+        emit(context_pack.RESTATE_REQUIREMENT)
+        for key in sorted(pack_info["sections"]):
+            emit(f"[上下文包:{key}]")
+    if orch_info is None:
+        emit(
+            "⑥ 编排表：本次未传 --orchestration / --single-task-declaration；若本单属于多任务或并行派发，"
+            "先读派单消息里的编排表信息（本任务结果包 / 并行组 / 写域冲突范围 / 依赖 / 回执 / 验收）"
+            "并在 outline 里对照；单任务简单派发可写一句单任务串行声明。"
+        )
+    elif orch_info["mode"] == "single":
+        emit("⑥ 编排表：单任务串行声明")
+        emit(f"单任务串行声明：{orch_info['declaration']}")
+        emit("开工提示：按单任务串行执行；若实际发现有多条任务或并行需求，先回主持补写编排表。")
+    else:
+        task = orch_info["task"]
+        emit(f"⑥ 编排表：{orch_info['path']}（本任务 {task['task_id']}）")
+        emit(f"结果包与目标：{task['package']}")
+        emit(f"并行组：{task['group']}；写域/冲突范围：{task['scope']}")
+        emit(f"依赖：{task['deps']}；状态：{task['status']}")
+        emit(f"执行设备与会话：{task['resource']}")
+        emit(f"回执收件人：{task['receipt']}")
+        emit(f"验收标准：{task['accept']}")
+        emit(f"停止 / 失败条件：{task['stop']}")
+        emit("开工提示：按本任务写域 / 依赖 / 回执与验收执行，不越界写并行组其他任务的冲突范围；依赖未完成不得开工。")
     owner = (ticket.get("owner_session_id") or "").strip()
     if not owner:
         owner = (attempt.get("coordinator_session_id") or "").strip() or "（工单未记录 owner）"
@@ -423,6 +497,8 @@ def main(argv=None):
         "--brief", default=None,
         help="方案简报文件；校验合格后打印简报路径与 §1/§5 原文",
     )
+    context_pack.add_arguments(parser)
+    orchestration.add_arguments(parser)
     args = parser.parse_args(argv)
 
     if not args.session_id.strip():
@@ -431,7 +507,21 @@ def main(argv=None):
 
     db_path = Path(args.db) if args.db else default_ticket_db()
     try:
-        return run(db_path, args.ticket, args.session_id.strip(), print, args.brief)
+        return run(
+            db_path, args.ticket, args.session_id.strip(), print, args.brief,
+            context_pack_file=args.context_pack,
+            mini_pack=args.mini_pack,
+            no_history=args.no_history,
+            no_history_reason=args.no_history_reason,
+            cross_machine=args.cross_machine,
+            context_pack_url=args.context_pack_url,
+            context_pack_summary=args.context_pack_summary,
+            orchestration_file=args.orchestration,
+            task_id=args.task,
+            single_task_declaration=args.single_task_declaration,
+            orchestration_url=args.orchestration_url,
+            orchestration_summary=args.orchestration_summary,
+        )
     except StartError as exc:
         print(f"进度：{exc.progress}")
         print(f"错误：{exc.message}", file=sys.stderr)

@@ -353,6 +353,7 @@ class SameSnapshotWaitComparisonTest(Fixture):
         self.assertIn("仍须运行 idle_watch.py 与 next_action.py", out)
         self.assertIn("冲突时以原始命令为准", out)
         self.assertIn("WAIT 集合", out)
+        self.assertIn("派发包台账", out)
 
 
 class SameSnapshotDispatchComparisonTest(Fixture):
@@ -471,6 +472,34 @@ class FallbackAndReadOnlyTest(Fixture):
                 conn.execute("INSERT INTO sessions (id,title) VALUES ('x','y')")
         finally:
             conn.close()
+
+    def test_dispatch_packs_section_reports_overdue_without_changing_precheck_exit(self):
+        packs = self.root / "packs"
+        pack = packs / "demo"
+        pack.mkdir(parents=True)
+        (pack / "dispatch.md").write_text("x", encoding="utf-8")
+        (pack / "dispatch.json").write_text(json.dumps({
+            "version": 1,
+            "slug": "demo",
+            "dispatched_at_ms": self.now_ms - 3600_000,
+            "dispatched_at": "2026-01-01T00:00:00+00:00",
+            "wait_timeout_seconds": 900,
+            "wait_timeout_raw": "15 分钟",
+            "delivery": {
+                "raw_target": str(self.root / "missing.txt"),
+                "target": str(self.root / "missing.txt"),
+                "kind": "local",
+            },
+        }), encoding="utf-8")
+        self.commit()
+        code, out, err = self.run_patrol("--packs-dir", str(packs), "--json")
+        self.assertEqual(code, 0, msg=err)
+        payload = json.loads(out)
+        packs_result = payload["dispatch_packs"]
+        self.assertEqual(1, packs_result["exit_code"])
+        self.assertEqual(1, packs_result["summary"]["overdue_no_receipt"])
+        self.assertEqual("missing", packs_result["findings"][0]["category"])
+        self.assertEqual("demo", packs_result["findings"][0]["slug"])
 
 
 class ConflictReportingTest(Fixture):

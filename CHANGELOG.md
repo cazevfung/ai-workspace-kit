@@ -1,5 +1,48 @@
 # 更新记录
 
+## 0.8.0（2026-12-23）
+
+2026-12-23 发布。**这一版把套件从 0.7.2 同步到 `D:/AI工作区` 当前 master（`4758970`，R-052 已收尾，含连续增量 R-035~R-052），带来中心库 schema 18、项目归档、跨机工单、判据反处方闸门、上下文包 / 任务编排表 / 主持直发派发包、交付核验与台账、无人值守告警去重冷却，以及新版 `video-jerky-repair` 技能；同步逐件对齐 `KEEP_AS_IS`，保住套件独有适配。**
+
+同步只读原工作区，不碰它的任何字节；跑完后自动脱敏，再逐件核对套件独有文件，最后在仓库检出与源码包两种口径下跑全量测试与安装核验。
+
+### 同步了什么
+
+在套件根跑 `python maintainer/sync_from_origin.py --origin D:/AI工作区`（退出码 0，再跑一次幂等）。同步脚本打印的九项文件数：
+
+- 框架代码：`task_center` 7 个文件、`tools` 70 个、`tests` 42 个、`examples` 2 个；
+- 文档与钩子：`docs` 15 个、`.githooks` 1 个；
+- 技能：`skills/generic` 126 个文件（22 个通用技能）、`skills/workspace` 47 个文件（7 个工作区技能）；
+- 设计史：`design/PRD` 20 个文件；套件自有的 `kit/PRD/` 8 份、`kit/tasks/` 起步模板 4 件与 `panel/` 没有动。
+- 同步后的自动脱敏报告命中 13 个文件；`python maintainer/redact_for_public.py --check` 退出码 0。
+
+这次新同步进来的文件有 `kit/docs/context-pack-template.md`、`kit/docs/orchestration-template.md`、`kit/docs/delivery-verification.md`、`kit/docs/跨机执行.md`；`kit/tools/` 新增 `check_dispatch_packs.py`、`context_pack.py`、`delivery_verification.py`、`dispatch_ledger.py`、`host_dispatch_payload.py`、`orchestration.py`、`patrol_alert.py`、`record_dispatch_receipt.py`、`remote_ticket.py`、`verify_delivery.py` 及对应 `test_dispatch_ledger.py`、`test_host_dispatch_payload.py`、`test_orchestration.py`、`test_patrol_alert.py`、`test_verify_delivery.py`；`kit/tests/` 新增 `test_criteria_prescriptive.py`、`test_remote_tickets.py`；`design/PRD/` 新增 `PRD-019-跨机执行与多设备工单跟踪.md`；`skills/generic/video-jerky-repair/` 新增 `av_check.py`、`check_full_cuts.py`、`cut_compare.py`、`rife_cutaware.py`、`rife_full.py`、`rife_smart.py`、`verify_gates.py` 并升级 SKILL。更新的有 `kit/task_center/db.py`（schema 18，`attempts.executor_device`）、`kit/task_center/core.py`（`archive_project`、`bind_session` 的 `device` / `<deviceId>::<sessionId>` 拆分、判据反处方闸门 `CRITERIA_PRESCRIPTIVE`、`sessions_for` 执行设备）、`kit/task_center/sessions_context.py`、`kit/tools/dispatch_payload.py`、`start_ticket.py`（上下文包 / 编排表 / 单任务串行声明注入与校验）、`idle_watch.py`（等下游识别与主持直发运行时台账）、`patrol_prerun.py`、`kit/docs/无人值守派单.md`、`kit/docs/protocol.md`、`kit/docs/brief-template.md`、`kit/docs/briefs.md`、`kit/docs/project-entry.md`、`design/AGENTS.md.origin`、`design/PRD/PRD-001` / `PRD-003` / `PRD-009` / `PRD-013`、`skills/workspace/prd-authoring` / `skill-routing` / `ticket-dispatch`。
+
+### KEEP_AS_IS 怎么收口
+
+`KEEP_AS_IS` 共 21 条（本版新增 `kit/tools/delivery_verification.py`、`kit/tools/test_verify_delivery.py`、`kit/tools/test_dispatch_ledger.py`）。用 `git -C D:/AI工作区 diff --stat 387e5f9..4758970 -- ...` 逐件核对：原有 18 条里只有四份有改动，已分别手工三方合并并保住套件适配；其余 14 条在 R-035~R-052 没有改动，保持套件版不动：
+
+- `kit/docs/protocol.md`：合入 R-035~R-052 的操作表与说明（`archive_project` 与归档态、`bind_session` 设备参数、schema 18、判据反处方闸门 R11、执行设备与跨机工单一节），合并 `revise_ticket` 行时保留套件的 `criteria 可选` 与「不传保留原值、版本不变」（AWK-128）口径，没有整份覆盖；套件独有的 schema 面说明与「发布类工单的提交落在哪里」仍在。
+- `kit/docs/无人值守派单.md`：合入上游 §11 新增的 0.9 / 0.8 / 0.7 三行变更记录，保留 AWK-127 的 0.5 行、§3 / §4 的 `awaiting_review` 派执行闸门与 30 分钟窗口口径。
+- `kit/task_center/core.py`：以套件版（含 AWK-125 `repair_merge_provenance` 与 AWK-128 `revise_ticket` 保留原判据）为一方、上游新改动为另一方三方合并，保住两个套件独有操作的字段与方法，并把 `revise_ticket` 显式传入新 `criteria(..., root=project["root"])` 签名；上游的 `archive_project`、`_project_archives`、`criteria` 的 R11 入口、`split_device_session` / `device_id`、`bind_session` 写 `executor_device` 全部保留。
+- `kit/tools/test_start_ticket.py`：合入上游新增的 `ContextPackOption` / `OrchestrationOption` 用例与 `run_start(..., extra=...)`（+211 行），保留按 `{{WORKSPACE}}` 字面量断言回执命令的套件适配。
+- 新增 `kit/tools/delivery_verification.py`：f-string 里的 `{{WORKSPACE}}` 改用 `WORKSPACE_HINT` 常量输出，避免花括号转义成单花括号（源树与装好后的命令提示都保持双花括号占位）。
+- 新增 `kit/tools/test_verify_delivery.py`、`kit/tools/test_dispatch_ledger.py`：测试夹具路径改用 `D:/ws`、`D:/home/demo` 这类公开绝对路径（保留 `{{WORKSPACE}}/tools/` 命令占位符），避免同步改写 `D:/AI工作区` 字面量后占位符不被绝对路径识别；断言一条未删。
+- 其余原有保留项 `kit/tools/auto_merge.py`、`work_gate.py`、`next_action.py`、`kit/task_center/__main__.py`、`kit/docs/closing.md`、`kit/tools/test_eol_check.py`、`test_work_gate.py`、`test_auto_merge.py`、`test_auto_merge_gates.py`、`test_auto_merge_zones.py`、`test_next_action.py`、`test_brief_gate.py`、`kit/tests/test_merge.py`、`test_revise_semantics.py` 保持套件版；`kit/PRD/PRD-015` 里指向 `task_center/core.py` 的行号随合并后代码更新为 `531-532`。
+- 同步后再次运行 `python maintainer/sync_from_origin.py --origin D:/AI工作区` 得到同一棵树（幂等）；`install.py` 的 `copy_tree` 跳过 `.data` / `.worktrees` / `.git` 的适配未动，`ls kit/tasks` 仍是四件起步模板。
+
+### 用例数与闸门
+
+**本机仓库（git 检出）**：`python tools/run_tests.py` 汇总 `tests/ 455 OK；tools/ 1028 OK | 合计 1483 项`，末行 `结果：全部通过`；4 条 skip（`test_brief_gate`、`test_close_gate`、`test_doc_gate` 各 1 条，以及 `test_dispatch_ledger` 1 条真实历史台账前提不成立）。`python verify/verify_install.py` 24/24 项全部 PASS。`python maintainer/redact_for_public.py --check` 退出码 0。
+
+**源码包（非 git 目录）**：把 `dist/ai-workspace-kit-0.8.0-source.zip` 解到非 git 临时目录跑同一条命令，汇总 `tests/ 455 OK；tools/ 1028 OK | 合计 1483 项`，末行 `结果：全部通过`；11 条 skip（`test_eol_check` 4 条、`test_doc_gate` 2 条、`test_auto_merge_zones` 1 条、`test_work_gate` 1 条、`test_close_gate` 1 条、`test_brief_gate` 1 条、`test_dispatch_ledger` 1 条，均为非 git 工作树前提不成立、真实历史台账或 dogfood 简报不在包内；补法是在该目录 `git init` 并提交一次，或补回对应 `.data` 历史台账 / `.data/untracked` 简报），没有删断言或迁就环境。
+
+### 发布件
+
+- `VERSION` 与 `plugin/draft/ghost.json` 的 `version` 都改为 `0.8.0`；`CHANGELOG.md`、`README.md` 与 `README.en.md` 同步更新到 0.8.0 的版本、用例数与新增能力。
+- `dist/` 只剩 `ai-workspace-kit-0.8.0.cindy`（`python tools/pack_plugin.py` 打出，包内 `ghost.json` 的 `version` 为 `0.8.0`，旧 `ai-workspace-kit-0.7.2.cindy` 已删除）与 `ai-workspace-kit-0.8.0-source.zip`（`git archive --format=zip --prefix=ai-workspace-kit-0.8.0/ HEAD` 生成，正式发布时协调会话从 `v0.8.0` tag 的树重生成）。
+- `v0.5.0` / `v0.5.1` / `v0.5.2` / `v0.6.0` / `v0.7.0` / `v0.7.1` / `v0.7.2` 已发 tag 与 Release 都没动；本单只交 `ticket/AWK-132` 分支，不 push、不合并 master、不打 `v0.8.0` tag、不建 GitHub Release（由协调会话在独立验收通过后做）。
+
 ## 0.7.2（2026-12-17）
 
 2026-12-17 发布。**这一版把套件从 0.7.1 同步到 `D:/AI工作区` 当前 master（`387e5f9`，R-034 已收尾，含历史里的 R-033 `654f5eb`），带来「机制防碎片化与规划准入」的规则与闸门：两态简报与「本轮承诺包」校验、`--brief` 两态统一校验、`docs/project-entry.md` 业务项目入口，以及 `无人值守派单.md` 的会话复用与验收分档口径；同时逐件对齐 `KEEP_AS_IS`，保住套件独有适配。**

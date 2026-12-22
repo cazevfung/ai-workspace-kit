@@ -10,7 +10,10 @@
 - 末条是我、且是在问（问句或提问卡），之后没有主人说话 → 我在等 → 等待时长
   达到 `--wait-minutes`（默认 30）记 `WAIT`，达到 `--stalled-minutes`（默认 120）
   另标 `STALLED`。
-- 末条是我、但不是问句 → 这一轮收口了，`OK`，不报。
+- 末条是我、但不是问句 → 这一轮收口了，`OK`，不报；**例外**：这个会话用
+  `send_to_session` 把活派给下游后还在等对方回话/回执，超过阈值仍无入站回话且
+  对应运行时台账交付未核验通过时，报 `reason=waiting_downstream`，写明在等谁与
+  等待时长（见 `judge_downstream`）。
 - 末条是主人、之后没有我的话 → 我该动了没动，记 `OWNER_SPOKE_NO_REPLY`，
   与上面同样按等待时长分级、同样计入 WAIT。
 - 末条是别的会话 `send_to_session` 打进来的消息 → **不算主人答复**，不看它，
@@ -53,7 +56,8 @@ WAIT 里 21 条是定时会话，真正在等人的那条要人从噪音里挑�
 `scheduled`），两个长度相加等于 `summary["total_wait"]`。
 
 只读：会话库照 `tools/session_roster.py` 的写法用 `mode=ro` 加 `PRAGMA query_only=ON`
-打开，一行都不写；工单库同样只读。缺库是错误（`DB_NOT_FOUND`），不是「没有悬空」。
+打开，一行都不写；工单库同样只读；运行时台账目录（可用 `--packs-dir` 指定）也只读扫描。
+缺库是错误（`DB_NOT_FOUND`），不是「没有悬空」。
 
     python tools/idle_watch.py                       # 人读：WAIT 段 + SCHEDULED 段 + 末行合计
     python tools/idle_watch.py --json                # 结构化结果
@@ -73,10 +77,13 @@ import argparse
 import datetime
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
 from pathlib import Path
+
+import dispatch_ledger
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB = ROOT / ".data" / "task-center.sqlite3"
@@ -113,6 +120,7 @@ WAIT = "WAIT"
 SCHEDULED = "SCHEDULED"
 STALLED = "STALLED"
 OWNER_SPOKE_NO_REPLY = "OWNER_SPOKE_NO_REPLY"
+WAITING_DOWNSTREAM = "waiting_downstream"
 MAIN_TASK = "main_task"
 TICKET_SIDE = "ticket_side"
 HISTORICAL = "HISTORICAL"
@@ -424,6 +432,369 @@ def tail_messages(conn: sqlite3.Connection, session_id: str) -> list[sqlite3.Row
         raise WatchError(f"SCHEMA_MISMATCH：读不了 messages 表（{exc}）") from exc
 
 
+def _message_columns(conn: sqlite3.Connection) -> set[str]:
+    try:
+        return {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+    except sqlite3.Error:
+        return set()
+
+
+def _rewind_clause(columns) -> str:
+    return " AND rewind_at IS NULL" if "rewind_at" in columns else ""
+
+
+def dispatch_events(conn: sqlite3.Connection, session_id: str) -> list[dict]:
+    """会话里最近的 `send_to_session` tool_use 派发记录（只读）。
+
+    数据源是会话库 `messages` 表的 `role='tool_use'`：`content` 是 JSON，含
+    `toolName` 与 `input`。支持 `mcp:cindy_helper:call_tool` 的
+    `{name: 'send_to_session', args: {...}}` 形态与直接 toolName 形态。
+    """
+    columns = _message_columns(conn)
+    if not columns:
+        return []
+    try:
+        rows = conn.execute(
+            "SELECT id, content, created_at FROM messages"
+            " WHERE session_id=? AND role='tool_use'"
+            + _rewind_clause(columns)
+            + " ORDER BY created_at DESC, rowid DESC",
+            (session_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    events = []
+    for row in rows:
+        try:
+            parsed = json.loads(row["content"] or "")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        tool_name = str(parsed.get("toolName") or "")
+        payload = parsed.get("input") if isinstance(parsed.get("input"), dict) else {}
+        is_send = tool_name == "send_to_session" or tool_name.endswith(":send_to_session")
+        if not is_send and payload.get("name") == "send_to_session":
+            is_send = True
+        if not is_send:
+            continue
+        args = payload.get("args") if isinstance(payload.get("args"), dict) else payload
+        target = args.get("target_session_id") or args.get("targetSessionId")
+        tool_use_id = parsed.get("toolUseId") or parsed.get("tool_use_id")
+        if not target and tool_use_id:
+            target = dispatched_target_from_result(conn, session_id, tool_use_id, columns)
+        message = args.get("message") or ""
+        slug = None
+        if isinstance(message, str):
+            found = dispatch_ledger.DISPATCH_SLUG_RE.search(message) or \
+                dispatch_ledger.PACK_SLUG_RE.search(message)
+            if found:
+                slug = found.group(1)
+        events.append({
+            "message_id": row["id"],
+            "created_at": as_millis(row["created_at"]),
+            "target_session_id": target,
+            "slug": slug,
+            "tool_use_id": tool_use_id,
+            "message": message if isinstance(message, str) else "",
+        })
+    return events
+
+
+def dispatched_target_from_result(conn, session_id, tool_use_id, columns):
+    """create 模式的 send_to_session 在 tool_result 里返回新建会话 id。"""
+    if "tool_use_id" not in columns:
+        return None
+    try:
+        rows = conn.execute(
+            "SELECT content FROM messages"
+            " WHERE session_id=? AND role='tool_result' AND tool_use_id=?"
+            + _rewind_clause(columns)
+            + " ORDER BY created_at DESC, rowid DESC LIMIT 3",
+            (session_id, tool_use_id),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    for row in rows:
+        try:
+            parsed = json.loads(row["content"] or "")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        for key in ("target_session_id", "session_id", "sessionId", "created_session_id"):
+            value = parsed.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+
+
+def answered_after(conn: sqlite3.Connection, session_id: str, at_ms: int) -> bool:
+    """派发之后有没有对方/主人的入站 user 消息（回话或新指令都算已恢复对话）。"""
+    columns = _message_columns(conn)
+    if not columns:
+        return False
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM messages WHERE session_id=? AND role='user'"
+            + _rewind_clause(columns)
+            + " AND created_at>? LIMIT 1",
+            (session_id, at_ms),
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
+def latest_open_dispatch(conn: sqlite3.Connection, session_id: str, at_ms: int):
+    """最近一次仍未收到入站回复的派发；最新派发已回话则不再判等下游。"""
+    events = dispatch_events(conn, session_id)
+    for event in events:
+        if event["created_at"] > at_ms:
+            continue
+        if answered_after(conn, session_id, event["created_at"]):
+            return None
+        return event
+    return None
+
+
+RECEIPT_PATTERNS = (
+    re.compile(r"(?:^|\n)\s*[A-Za-z]{2,}-\d+\s*/\s*状态"),
+    re.compile(r"状态\s*(?:为|是|[:：])?\s*(?:awaiting_review|rework|done|rejected|running|blocked|submitted|accepted)", re.I),
+    re.compile(r"submission_id\s*[=：:]", re.I),
+    re.compile(r"head_sha\s*[=：:]", re.I),
+    re.compile(r"review(?:_id|\s+id)?\s*[=：:]?\s*[0-9a-fA-F]{8,}", re.I),
+    re.compile(r"(?:^|\n)\s*结论\s*[:：]"),
+)
+CONCLUSION_PATTERNS = RECEIPT_PATTERNS + (
+    re.compile(r"(?:^|\n)\s*(?:提交完毕|验收完成|已完成|已处理|已答复|结案|收口)"),
+    re.compile(r"提交完毕|验收完成|已处理完毕"),
+)
+
+
+def is_directed_session_target(target) -> bool:
+    """send_to_session 的派发对象应是会话 id 或 <device>::<sessionId>。
+
+    `cindy://session/...` 链接或带 `?device=` 的分享链接不是合法目标会话 id，
+    这一类不算「派给下游」。
+    """
+    if not target:
+        return False
+    text = str(target).strip()
+    if not text:
+        return False
+    low = text.lower()
+    if low.startswith(("http://", "https://", "cindy://")):
+        return False
+    if "?device=" in low or "~~~~~~~~~~" in text:
+        return False
+    if "/" in text or "?" in text or " " in text:
+        return False
+    return True
+
+
+def message_is_receipt_format(message: str) -> bool:
+    return any(pattern.search(message or "") for pattern in RECEIPT_PATTERNS)
+
+
+def message_is_conclusion_format(message: str) -> bool:
+    return any(pattern.search(message or "") for pattern in CONCLUSION_PATTERNS)
+
+
+def same_session_target(target, session_id) -> bool:
+    if not target or not session_id:
+        return False
+    target_text = str(target).strip()
+    wanted = str(session_id).strip()
+    if target_text == wanted:
+        return True
+    if "::" in target_text and target_text.rsplit("::", 1)[-1] == wanted:
+        return True
+    return wanted in target_text
+
+
+def authority_sessions(ticket_conn: sqlite3.Connection, session_id: str) -> set[str]:
+    """这笔会话的 owner / 协调 / 请求方（给它们发的是回执或确认，不是派下游）。"""
+    names = {row[0] for row in ticket_conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    result: set[str] = set()
+    if "attempts" not in names:
+        return result
+    attempt_cols = {row[1] for row in ticket_conn.execute("PRAGMA table_info(attempts)")}
+    ticket_cols = ({row[1] for row in ticket_conn.execute("PRAGMA table_info(tickets)")}
+                   if "tickets" in names else set())
+    ticket_ids = set()
+    try:
+        rows = ticket_conn.execute(
+            "SELECT ticket_id, coordinator_session_id FROM attempts WHERE session_id=?",
+            (session_id,),
+        ).fetchall()
+        for row in rows:
+            if row["ticket_id"]:
+                ticket_ids.add(row["ticket_id"])
+            if row["coordinator_session_id"]:
+                result.add(row["coordinator_session_id"])
+        if {"reviews", "submissions"}.issubset(names):
+            rows = ticket_conn.execute(
+                "SELECT a.ticket_id AS ticket_id, a.coordinator_session_id AS coordinator"
+                " FROM reviews r JOIN submissions s ON s.id = r.submission_id"
+                " JOIN attempts a ON a.id = s.attempt_id"
+                " WHERE r.reviewer_session_id=?",
+                (session_id,),
+            ).fetchall()
+            for row in rows:
+                if row["ticket_id"]:
+                    ticket_ids.add(row["ticket_id"])
+                if row["coordinator"]:
+                    result.add(row["coordinator"])
+        if "tickets" in names and ticket_ids:
+            select_cols = ["owner_session_id"]
+            if "requester_session_id" in ticket_cols:
+                select_cols.append("requester_session_id")
+            placeholders = ",".join("?" for _ in ticket_ids)
+            rows = ticket_conn.execute(
+                f"SELECT {', '.join(select_cols)} FROM tickets"
+                f" WHERE id IN ({placeholders})",
+                tuple(ticket_ids),
+            ).fetchall()
+            for row in rows:
+                for col in select_cols:
+                    if row[col]:
+                        result.add(row[col])
+    except sqlite3.Error:
+        return result
+    return result
+
+
+def last_inbound_peer_sender(conn: sqlite3.Connection, session_id: str, before_ms: int):
+    """派发前最近一条入站同伴消息的发送方：回给对方不算派下游。"""
+    columns = _message_columns(conn)
+    if not columns:
+        return None
+    try:
+        rows = conn.execute(
+            "SELECT content, agent_meta, created_at FROM messages"
+            " WHERE session_id=? AND role='user'"
+            + _rewind_clause(columns)
+            + " ORDER BY created_at DESC, rowid DESC LIMIT 20",
+            (session_id,),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    for row in rows:
+        if as_millis(row["created_at"]) >= before_ms:
+            continue
+        raw = row["agent_meta"] or ""
+        try:
+            meta = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(meta, dict):
+            continue
+        origin = meta.get("origin")
+        if isinstance(origin, dict):
+            sender = origin.get("senderSessionId") or origin.get("sessionId")
+            if isinstance(sender, str) and sender.strip():
+                return sender.strip()
+        request = meta.get("agent-request")
+        if isinstance(request, dict):
+            sender = request.get("senderSessionId") or request.get("sessionId")
+            if isinstance(sender, str) and sender.strip():
+                return sender.strip()
+        if "origin" in meta or "agent-request" in meta:
+            return None
+        if "sourceDevice" in meta:
+            return None
+    return None
+
+
+def dispatch_is_receipt_or_notification(dispatch: dict) -> bool:
+    """按消息格式判回执/通知，不靠正文里出现「回执」等裸关键词。
+
+    工作区派单规矩本身就要求「完成后发回执」；单看这个词会把真派任务误排除。
+    """
+    message = dispatch.get("message") or ""
+    if not message:
+        return False
+    if "主持直发派发包：" in message or "派发包落点：" in message:
+        return False
+    return message_is_receipt_format(message)
+
+
+def assistant_closing_after(tail: list[sqlite3.Row], dispatch_at: int) -> bool:
+    """看派发后末条助手消息：只有命中结构化结案/状态回执格式才算已收口。
+
+    不要求末条必须命中一份固定等待词表：没命中结案格式的（包括
+    「已安排下游制作会话处理」这种自然表述）仍按等下游继续判。
+    """
+    text = ""
+    latest = -1
+    for item in tail:
+        if item["role"] != "assistant":
+            continue
+        at = as_millis(item["created_at"])
+        if at < dispatch_at:
+            continue
+        if at >= latest:
+            latest = at
+            text = message_text(item["content"])
+    if not text.strip():
+        return False
+    return message_is_conclusion_format(text)
+
+
+def dispatch_qualifies_for_wait(dispatch: dict, tail: list[sqlite3.Row],
+                                session_id: str, sessions_conn: sqlite3.Connection,
+                                ticket_conn: sqlite3.Connection) -> bool:
+    """按派发对象与会话关系判是否真正派给下游；回执/确认/结案不报。"""
+    target = dispatch.get("target_session_id")
+    if not is_directed_session_target(target):
+        return False
+    authorities = authority_sessions(ticket_conn, session_id)
+    if any(same_session_target(target, item) for item in authorities):
+        return False
+    peer_sender = last_inbound_peer_sender(
+        sessions_conn, session_id, dispatch.get("created_at", 0))
+    if peer_sender and same_session_target(target, peer_sender):
+        return False
+    if dispatch_is_receipt_or_notification(dispatch):
+        return False
+    if assistant_closing_after(tail, dispatch.get("created_at", 0)):
+        return False
+    return True
+
+
+def _dispatch_matches_ledger(dispatch: dict, record: dict, session_id: str) -> bool:
+    slug = dispatch.get("slug")
+    if slug and record.get("slug") == slug:
+        return True
+    target = str(dispatch.get("target_session_id") or "")
+    if target and record.get("target_session_id") == target:
+        return True
+    if record.get("session_id") == session_id:
+        try:
+            delta = dispatch["created_at"] - int(record.get("dispatched_at_ms") or 0)
+        except (TypeError, ValueError):
+            return False
+        if -5 * 60000 <= delta <= dispatch_ledger.RECEIPT_MATCH_WINDOW_MS:
+            return True
+    return False
+
+
+def delivery_verified_for_dispatch(dispatch: dict, session_id: str,
+                                   ledger_records: list[dict], verify_cache: dict) -> bool:
+    """对应运行时台账里的交付落点已核验通过：等下游已恢复，不报悬空。"""
+    for record in ledger_records:
+        if not _dispatch_matches_ledger(dispatch, record, session_id):
+            continue
+        key = record.get("_path") or record.get("slug")
+        if key not in verify_cache:
+            verify_cache[key] = dispatch_ledger.verify_record(record)
+        if verify_cache[key].get("ok"):
+            return True
+    return False
+
+
 # ---------------------------------------------------------------- 判定
 
 
@@ -464,10 +835,35 @@ def judge(tail: list[sqlite3.Row], at_ms: int, wait_minutes: float, stalled_minu
     }
 
 
+def judge_downstream(dispatch: dict, tail: list[sqlite3.Row], at_ms: int,
+                     wait_minutes: float, stalled_minutes: float):
+    """派给下游后一直没回话/没回执：末条不是问句也报等下游。"""
+    dispatch_at = int(dispatch.get("created_at") or 0)
+    assistant_at = 0
+    for item in tail:
+        if item["role"] == "assistant":
+            assistant_at = max(assistant_at, as_millis(item["created_at"]))
+    wait_from = max(dispatch_at, assistant_at) if assistant_at else dispatch_at
+    minutes = round(max(0.0, (at_ms - wait_from) / 60000.0), 1)
+    if minutes < wait_minutes:
+        return None
+    target = dispatch.get("target_session_id") or "下游会话"
+    return {
+        "message_at": wait_from,
+        "waiting_minutes": minutes,
+        "reason": WAITING_DOWNSTREAM,
+        "stalled": minutes >= stalled_minutes,
+        "waiting_for": target,
+        "dispatch_at": dispatch_at,
+        "dispatch_message_id": dispatch.get("message_id"),
+        "dispatch_slug": dispatch.get("slug"),
+    }
+
+
 def scan(sessions_conn: sqlite3.Connection, ticket_conn: sqlite3.Connection,
          workdirs, wait_minutes: float = 30, stalled_minutes: float = 120,
          at_ms: int | None = None, since_hours: float = DEFAULT_SINCE_HOURS,
-         include_history: bool = False) -> dict:
+         include_history: bool = False, packs_dir=None) -> dict:
     """扫一遍，返回结构化结果（人读输出与 --json 都从这里出）。
 
     `summary["wait"]` 只数**进了退出码**的条目，且只数非定时会话。历史条目
@@ -482,6 +878,9 @@ def scan(sessions_conn: sqlite3.Connection, ticket_conn: sqlite3.Connection,
     """
     at_ms = now_ms() if at_ms is None else int(at_ms)
     bound = bound_sessions(ticket_conn)
+    packs_path = Path(packs_dir) if packs_dir else dispatch_ledger.default_packs_dir()
+    ledger_records, _legacy, _errors = dispatch_ledger.load_ledgers(packs_path)
+    verify_cache = {}
     window_minutes = max(0.0, float(since_hours)) * 60.0
     records = []
     scheduled_records = []
@@ -498,12 +897,19 @@ def scan(sessions_conn: sqlite3.Connection, ticket_conn: sqlite3.Connection,
             skipped_active += 1  # 单子还在跑：它的沉默归工单流程
             continue
         tail = tail_messages(sessions_conn, session_id)
-        if not tail:
-            continue
-        verdict = judge(tail, at_ms, wait_minutes, stalled_minutes)
+        scheduled = is_scheduled_source(row["source"])
+        verdict = judge(tail, at_ms, wait_minutes, stalled_minutes) if tail else None
+        if verdict is None and not scheduled:
+            dispatch = latest_open_dispatch(sessions_conn, session_id, at_ms)
+            if (dispatch is not None
+                    and dispatch_qualifies_for_wait(
+                        dispatch, tail, session_id, sessions_conn, ticket_conn)
+                    and not delivery_verified_for_dispatch(
+                        dispatch, session_id, ledger_records, verify_cache)):
+                verdict = judge_downstream(dispatch, tail, at_ms,
+                                           wait_minutes, stalled_minutes)
         if verdict is None:
             continue
-        scheduled = is_scheduled_source(row["source"])
         history_kind = None
         if not scheduled:
             if mark.get("closed"):
@@ -550,6 +956,8 @@ def scan(sessions_conn: sqlite3.Connection, ticket_conn: sqlite3.Connection,
             "stalled": sum(1 for item in actionable if item["stalled"]),
             "main_task": sum(1 for item in actionable if item["kind"] == MAIN_TASK),
             "ticket_side": sum(1 for item in actionable if item["kind"] == TICKET_SIDE),
+            "waiting_downstream": sum(1 for item in actionable
+                                      if item["reason"] == WAITING_DOWNSTREAM),
             "skipped_active_ticket": skipped_active,
             "skipped_closed_ticket": skipped_closed,
             "skipped_stale": skipped_stale,
@@ -585,6 +993,8 @@ def human_line(item: dict) -> str:
         fields.append(OWNER_SPOKE_NO_REPLY)
     elif item["reason"] == "ask_card":
         fields.append("[ASK_CARD]")
+    elif item["reason"] == WAITING_DOWNSTREAM:
+        fields.append(f"[WAITING_DOWNSTREAM -> {item.get('waiting_for') or '下游会话'}]")
     return " ".join(fields).rstrip()
 
 
@@ -599,7 +1009,9 @@ def summary_line(result: dict) -> str:
         f"（≥{wait_text} 分钟 {summary['wait_minutes']} 条，"
         f"≥{stalled_text} 分钟 {summary['stalled']} 条）；"
         f"主任务 {summary['main_task']} 条，单子侧 {summary['ticket_side']} 条；"
-        f"在跑工单跳过 {summary['skipped_active_ticket']} 条；"
+        + (f"等下游 {summary['waiting_downstream']} 条；"
+           if summary.get("waiting_downstream") else "")
+        + f"在跑工单跳过 {summary['skipped_active_ticket']} 条；"
         f"关单历史 {summary['skipped_closed_ticket']} 条；"
         f"超窗口 {summary['skipped_stale']} 条"
     )
@@ -668,6 +1080,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                              "（默认 24；算的是等待时长，不是会话创建时间）")
     parser.add_argument("--include-history", action="store_true",
                         help="连关单历史与超窗口的条目一并列出（仍不计入退出码）")
+    parser.add_argument("--packs-dir", default=None, metavar="PATH",
+                        help="主持直发派发包根目录（用来判断交付是否已核验通过）；默认主检出 .data/untracked/dispatch-packs")
     parser.add_argument("--json", action="store_true", help="输出结构化结果")
     return parser.parse_args(argv)
 
@@ -705,7 +1119,8 @@ def main(argv: list[str] | None = None) -> int:
                       wait_minutes=args.wait_minutes,
                       stalled_minutes=args.stalled_minutes,
                       since_hours=args.since_hours,
-                      include_history=args.include_history)
+                      include_history=args.include_history,
+                      packs_dir=args.packs_dir)
     except WatchError as exc:
         print(str(exc), file=sys.stderr)
         return 2

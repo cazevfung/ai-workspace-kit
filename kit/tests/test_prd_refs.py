@@ -225,6 +225,8 @@ class PrdRefsMigrationTest(PrdRefsBase):
         conn = sqlite3.connect(self.db)
         try:
             conn.execute("ALTER TABLE tickets DROP COLUMN prd_refs")
+            # 18 才加的 attempts.executor_device 也要去掉，否则这不是真正的 v16 形状。
+            conn.execute("ALTER TABLE attempts DROP COLUMN executor_device")
             conn.execute("PRAGMA user_version=16")
             conn.commit()
         finally:
