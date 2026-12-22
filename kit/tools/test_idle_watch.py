@@ -167,7 +167,8 @@ def build_ticket_db(path, attempts=(), tickets=(), reviews=()):
 
 
 def scan_fixture(sessions=(), messages=(), attempts=(), workdirs=(WORKDIR,),
-                 tickets=(), since_hours=24, include_history=False, reviews=()):
+                 tickets=(), since_hours=24, include_history=False, reviews=(),
+                 packs_dir=None):
     """造两套临时库，跑一次 scan，返回结构化结果。"""
     import tempfile
 
@@ -182,7 +183,8 @@ def scan_fixture(sessions=(), messages=(), attempts=(), workdirs=(WORKDIR,),
         result = idle_watch.scan(sessions_conn, ticket_conn, workdirs,
                                  wait_minutes=30, stalled_minutes=120, at_ms=NOW,
                                  since_hours=since_hours,
-                                 include_history=include_history)
+                                 include_history=include_history,
+                                 packs_dir=packs_dir)
     finally:
         sessions_conn.close()
         ticket_conn.close()
@@ -346,6 +348,266 @@ class IdleWatchTest(unittest.TestCase):
 
         self.assertEqual(flagged_ids(result), [session])
         self.assertAlmostEqual(result["waiting"][0]["waiting_minutes"], 120, delta=0.5)
+
+
+class WaitingDownstreamTest(unittest.TestCase):
+    """派给下游后等回执/交付：末条不是问句也要报，已回话/已核验/定时/关单不误报。"""
+
+    def dispatch_message(self, session, minutes_ago, target="downstream-1",
+                         tool_name="mcp:cindy_helper:call_tool", content=None,
+                         message=None):
+        payload = {
+            "toolUseId": f"tool-{session}-{minutes_ago}",
+            "toolName": tool_name,
+            "input": {
+                "name": "send_to_session",
+                "args": {
+                    "target_session_id": target,
+                    "message": message if message is not None else
+                    "主持直发派发包：demo\n派发包落点：D:/x/dispatch-packs/demo/dispatch.md",
+                },
+            },
+        }
+        return message_row(session, "tool_use", minutes_ago,
+                           content=content or json.dumps(payload, ensure_ascii=False))
+
+    def test_waiting_downstream_is_reported_with_target_and_duration(self):
+        session = "wwwwwwww-0001-4001-8001-000000000001"
+        sessions = [session_row(session, title="视频主持")]
+        messages = [
+            message_row(session, "user", 300, content=text("把活派下去"), agent_meta=owner_meta()),
+            self.dispatch_message(session, 250),
+            message_row(session, "assistant", 245,
+                        content=text("已派给下游脚本会话，等它改完我再复审。")),
+        ]
+        result = scan_fixture(sessions, messages)
+        self.assertEqual([session], flagged_ids(result))
+        item = result["waiting"][0]
+        self.assertEqual(idle_watch.WAITING_DOWNSTREAM, item["reason"])
+        self.assertEqual("downstream-1", item["waiting_for"])
+        self.assertAlmostEqual(item["waiting_minutes"], 245, delta=0.5)
+        self.assertTrue(item["stalled"])
+        line = idle_watch.human_line(item)
+        self.assertIn("WAITING_DOWNSTREAM", line)
+        self.assertIn("downstream-1", line)
+        self.assertEqual(1, result["summary"]["waiting_downstream"])
+
+    def test_downstream_reply_clears_wait(self):
+        session = "wwwwwwww-0002-4002-8002-000000000002"
+        sessions = [session_row(session)]
+        messages = [
+            self.dispatch_message(session, 250),
+            message_row(session, "assistant", 245, content=text("等下游回执。")),
+            message_row(session, "user", 5, content=text("下游已回：改完了"),
+                        agent_meta=peer_meta()),
+        ]
+        result = scan_fixture(sessions, messages)
+        self.assertEqual([], flagged_ids(result))
+
+    def test_verified_ledger_delivery_clears_wait(self):
+        import tempfile
+        session = "wwwwwwww-0003-4003-8003-000000000003"
+        sessions = [session_row(session)]
+        messages = [
+            self.dispatch_message(session, 250),
+            message_row(session, "assistant", 245, content=text("等下游回执。")),
+        ]
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            target = root / "成片.txt"
+            target.write_text("done", encoding="utf-8")
+            pack = root / "demo"
+            pack.mkdir()
+            (pack / "dispatch.md").write_text("x", encoding="utf-8")
+            (pack / "dispatch.json").write_text(json.dumps({
+                "version": 1, "slug": "demo", "session_id": session,
+                "dispatched_at_ms": NOW - 250 * 60000,
+                "dispatched_at": "2026-01-01T00:00:00+00:00",
+                "delivery": {
+                    "raw_target": str(target), "target": str(target),
+                    "kind": "local", "expect_size": 4, "expect_sha256": None,
+                },
+            }), encoding="utf-8")
+            result = scan_fixture(sessions, messages, packs_dir=root)
+        self.assertEqual([], flagged_ids(result))
+
+    def test_scheduled_downstream_wait_not_reported(self):
+        """定时巡检会话自己的派发不在等下游判定里报（避免巡检库存被误报）。"""
+        session = "wwwwwwww-0004-4004-8004-000000000004"
+        sessions = [session_row(session, source="scheduler")]
+        messages = [
+            self.dispatch_message(session, 250),
+            message_row(session, "assistant", 245, content=text("等下游回执。")),
+        ]
+        result = scan_fixture(sessions, messages)
+        self.assertEqual([], flagged_ids(result))
+        self.assertEqual([], result["scheduled"])
+
+    def test_executor_receipt_to_coordinator_then_closing_not_reported(self):
+        """执行会话把回执发给协调会话后正常结束：不是等下游。"""
+        session = "wwwwwwww-0006-4006-8006-000000000006"
+        coordinator = "coord-receipt-1"
+        sessions = [session_row(session, title="CH-242 执行")]
+        messages = [
+            self.dispatch_message(
+                session, 250, target=coordinator,
+                message="CH-242 / 状态 rework / review 46fcc848-2f07-44e4"),
+            message_row(session, "assistant", 245,
+                        content=text("CH-242 返工提交完毕，当前状态为 awaiting_review。")),
+        ]
+        attempts = [(session, coordinator, "rejected", "CH-242")]
+        tickets = [("CH-242", "rework")]
+        result = scan_fixture(sessions, messages, attempts=attempts, tickets=tickets)
+        self.assertEqual([], flagged_ids(result))
+
+    def test_reviewer_receipt_to_coordinator_not_reported(self):
+        """验收会话把 review 回执发给协调会话后正常结束：不是等下游。"""
+        session = "wwwwwwww-0007-4007-8007-000000000007"
+        executor = "wwwwwwww-0008-4008-8008-000000000008"
+        coordinator = "coord-receipt-2"
+        sessions = [session_row(session, title="CH-242 验收")]
+        messages = [
+            self.dispatch_message(
+                session, 250, target=coordinator,
+                message="CH-242 / 状态 rework / review 46fcc848"),
+            message_row(session, "assistant", 245,
+                        content=text("CH-242 独立验收完成，结论 reject。")),
+        ]
+        attempts = [(executor, coordinator, "accepted", "CH-242")]
+        tickets = [("CH-242", "rework")]
+        reviews = [(session, executor)]
+        result = scan_fixture(sessions, messages, attempts=attempts,
+                              tickets=tickets, reviews=reviews)
+        self.assertEqual([], flagged_ids(result))
+
+    def test_host_reply_to_peer_notification_then_owner_reply_not_reported(self):
+        """主持收到同伴通知、回确认并答复主人：末条完整结案，不算等下游。"""
+        session = "wwwwwwww-0009-4009-8009-000000000009"
+        peer = "peer-notify-1"
+        sessions = [session_row(session, title="PSD 主持")]
+        peer_meta = json.dumps({
+            "origin": {"kind": "session", "senderSessionId": peer},
+        })
+        messages = [
+            message_row(session, "user", 300,
+                        content=text("工作区机制更新，请重读并确认"),
+                        agent_meta=peer_meta),
+            self.dispatch_message(session, 250, target=peer,
+                                  message="已重读 PRD 并确认理解。"),
+            message_row(session, "assistant", 245,
+                        content=text("已读并确认理解。以后每笔交付都会先核验落点再放行。")),
+        ]
+        result = scan_fixture(sessions, messages)
+        self.assertEqual([], flagged_ids(result))
+
+    def test_notification_with_closing_conclusion_not_reported(self):
+        """主持收到同伴通知、回通知并答复主人：不是向下游派任务。"""
+        session = "wwwwwwww-0010-4010-8010-000000000010"
+        remote = "remote-session-2"
+        sessions = [session_row(session)]
+        peer_meta = json.dumps({
+            "origin": {"kind": "session", "senderSessionId": remote},
+        })
+        messages = [
+            message_row(session, "user", 300, content=text("请同步接收端进度"),
+                        agent_meta=peer_meta),
+            self.dispatch_message(session, 250, target=remote,
+                                  message="补充：产出后请把 PNG 发到接收端。"),
+            message_row(session, "assistant", 245,
+                        content=text("明白，已经把接收端开好，产出后我会贴图核对版式。")),
+        ]
+        result = scan_fixture(sessions, messages)
+        self.assertEqual([], flagged_ids(result))
+
+    def test_dispatch_asking_for_receipt_still_reports_waiting_downstream(self):
+        """A：派真任务的消息含「完成后发回执」仍报等下游，不被裸关键词排除。"""
+        session = "wwwwwwww-0012-4012-8012-000000000012"
+        sessions = [session_row(session)]
+        messages = [
+            message_row(session, "user", 300, content=text("把成片交给下游"),
+                        agent_meta=owner_meta()),
+            self.dispatch_message(
+                session, 250, target="downstream-producer-1",
+                message="把开场 15 秒重剪成温暖版，完成后发回执给我。"),
+            message_row(session, "assistant", 245,
+                        content=text("已派给下游制作会话，等它改完我再复审。")),
+        ]
+        result = scan_fixture(sessions, messages)
+        self.assertEqual([session], flagged_ids(result))
+        item = result["waiting"][0]
+        self.assertEqual(idle_watch.WAITING_DOWNSTREAM, item["reason"])
+        self.assertEqual("downstream-producer-1", item["waiting_for"])
+
+    def test_dispatch_with_generic_arrangement_reply_still_reports_waiting_downstream(self):
+        """B：末条写「已安排下游制作会话处理」不在固定等待词表里仍报等下游。"""
+        session = "wwwwwwww-0013-4013-8013-000000000013"
+        sessions = [session_row(session)]
+        messages = [
+            self.dispatch_message(
+                session, 250, target="downstream-producer-2",
+                message="请制作下一版样张，完成后发回执给我。"),
+            message_row(session, "assistant", 245,
+                        content=text("已安排下游制作会话处理。")),
+        ]
+        result = scan_fixture(sessions, messages)
+        self.assertEqual([session], flagged_ids(result))
+        item = result["waiting"][0]
+        self.assertEqual(idle_watch.WAITING_DOWNSTREAM, item["reason"])
+        self.assertEqual("downstream-producer-2", item["waiting_for"])
+
+    def test_malformed_link_target_not_treated_as_downstream_wait(self):
+        """把 cindy:// 分享链接误填进 target_session_id 不算派给下游会话。"""
+        session = "wwwwwwww-0014-4014-8014-000000000014"
+        sessions = [session_row(session)]
+        messages = [
+            self.dispatch_message(
+                session, 250,
+                target="cindy://session/remote-x?device=%5B%22dev%22%5D~~~~~~~~~~",
+                message="补充：产出后请发 PNG 到接收端。"),
+            message_row(session, "assistant", 245,
+                        content=text("明白，已经把接收端开好。")),
+        ]
+        result = scan_fixture(sessions, messages)
+        self.assertEqual([], flagged_ids(result))
+
+    def test_task_dispatch_followed_by_complete_conclusion_not_reported(self):
+        """即使消息像派任务，末条已是结构化结案/状态回执也不报。"""
+        session = "wwwwwwww-0011-4011-8011-000000000011"
+        sessions = [session_row(session)]
+        messages = [
+            self.dispatch_message(session, 250),
+            message_row(session, "assistant", 245,
+                        content=text("提交完毕，当前状态 awaiting_review，结论已写清。")),
+        ]
+        result = scan_fixture(sessions, messages)
+        self.assertEqual([], flagged_ids(result))
+
+    def test_structured_receipt_message_to_non_authority_still_excluded(self):
+        """按消息格式识别回执：工单号 / 状态 + review 回执不是派任务。"""
+        session = "wwwwwwww-0015-4015-8015-000000000015"
+        sessions = [session_row(session)]
+        messages = [
+            self.dispatch_message(
+                session, 250, target="unspecified-session",
+                message="CH-242 / 状态 rework / review 46fcc848-2f07-44e4"),
+            message_row(session, "assistant", 245,
+                        content=text("已完成本轮处理。")),
+        ]
+        result = scan_fixture(sessions, messages)
+        self.assertEqual([], flagged_ids(result))
+
+    def test_closed_ticket_downstream_wait_is_history_not_wait(self):
+        session = "wwwwwwww-0005-4005-8005-000000000005"
+        sessions = [session_row(session, title="AW-900 执行")]
+        messages = [
+            self.dispatch_message(session, 250),
+            message_row(session, "assistant", 245, content=text("等下游回执。")),
+        ]
+        attempts = [(session, None, "accepted", "AW-900")]
+        tickets = [("AW-900", "done")]
+        result = scan_fixture(sessions, messages, attempts=attempts, tickets=tickets)
+        self.assertEqual([], flagged_ids(result))
+        self.assertEqual(1, result["summary"]["skipped_closed_ticket"])
 
 
 class QuestionDetectionTest(unittest.TestCase):

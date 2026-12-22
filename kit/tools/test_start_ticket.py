@@ -103,6 +103,51 @@ CRITERIA = [
     {"id": "C2", "text": "判断类：当前尝试已绑定到传入 session；反例：跳过 bind 仍返回 0"},
 ]
 
+PACK_CONTENT = """# 启动上下文包
+
+## 1. 当前任务与用户要求
+
+目标：在开工时能看到上下文包指针与复述要求。
+
+## 2. 历史时间线与已否方向
+
+- 2026-12-20 v1 已否：只复制用户原话。
+
+## 3. 正例参考
+
+- 旧稿 v0 的结构清晰。
+
+## 4. 反例与禁止重复的坑
+
+- 反例：把历史全删了重新想。
+
+## 5. 权威事实与素材索引
+
+- PRD-001 v0.24 §21（2026-12-21）为准。
+
+## 6. 参考会话索引
+
+| 会话 / 文件 | 看什么（值得借鉴） | 别学什么（已否做法） |
+| --- | --- | --- |
+| 旧会话 s-1 | 看什么：用户反馈原话 | 别学什么：把四件事塞进一个会话 |
+
+## 7. 边界与不做
+
+- 不改 schema。
+
+## 8. 开工前复述要求
+
+- 复述旧坑与正例，再动笔。
+"""
+
+ORCH_TABLE = """# 任务编排表（启动测试）
+
+| 任务编号 | 结果包与目标 | 输入 / 上下文包或无历史声明 | 产物落点与写域 / 冲突范围 | 依赖 | 并行组 | 执行设备与会话 | 回执收件人 | 验收标准 | 停止 / 失败条件 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| T1 | 制作 A 镜头字幕 | context-pack.md | `out/A/` | 无 | P1 | 本机 + 新建执行会话 | coord-1 | 逐句核对字幕 | 素材缺失即停 | 待派发 |
+| T2 | 制作 B 镜头字幕 | context-pack.md | `out/B/` | 无 | P1 | 本机 + 新建执行会话 | coord-1 | 逐句核对字幕 | 素材缺失即停 | 待派发 |
+"""
+
 COORDINATOR = "coordinator-1"
 EXECUTOR = "executor-1"
 OTHER = "other-session-1"
@@ -174,7 +219,7 @@ class Fixture(unittest.TestCase):
 
     # ---- 观察与断言
 
-    def run_start(self, session_id=EXECUTOR, db_path=None, brief_path=None):
+    def run_start(self, session_id=EXECUTOR, db_path=None, brief_path=None, extra=None):
         out, err = io.StringIO(), io.StringIO()
         argv = [
             "--ticket", self.ticket_id,
@@ -183,6 +228,8 @@ class Fixture(unittest.TestCase):
         ]
         if brief_path is not None:
             argv += ["--brief", str(brief_path)]
+        if extra:
+            argv += list(extra)
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = start_ticket.main(argv)
         return code, out.getvalue(), err.getvalue()
@@ -548,6 +595,168 @@ class NonGit(Fixture):
         self.assertIn(
             "python {{WORKSPACE}}/tools/receipt_payload.py --ticket " + ticket_id, out
         )
+
+
+class ContextPackOption(Fixture):
+    """开工命令能读到 / 提示上下文包：传合规包打印指针与复述要求，传坏包或跨机只给本机路径在绑定前拒绝，不传则提示。"""
+
+    def write_pack(self, text=PACK_CONTENT):
+        path = self.root / "context-pack.md"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_no_pack_flags_prints_reminder_and_still_binds(self):
+        ticket_id, attempt_id, _ = self.make_ticket(git=True)
+        code, out, err = self.run_start(EXECUTOR)
+        self.assertEqual(0, code, f"stdout={out}\nstderr={err}")
+        self.assertIn("⑤ 上下文包", out)
+        self.assertIn("上下文包", out)
+        self.assertIn("无历史", out)
+        ticket, attempt = self.db_state()
+        self.assertEqual("running", ticket["state"])
+        self.assertEqual(EXECUTOR, attempt["session_id"])
+
+    def test_valid_pack_prints_pointer_and_restate_requirement(self):
+        ticket_id, _, _ = self.make_ticket(git=True)
+        pack = self.write_pack()
+        code, out, err = self.run_start(EXECUTOR, extra=["--context-pack", str(pack)])
+        self.assertEqual(0, code, f"stdout={out}\nstderr={err}")
+        self.assertIn("⑤ 上下文包：完整上下文包", out)
+        self.assertIn(str(pack), out)
+        self.assertIn("复述", out)
+        self.assertIn("旧坑", out)
+        ticket, attempt = self.db_state()
+        self.assertEqual("running", ticket["state"])
+        self.assertEqual(EXECUTOR, attempt["session_id"])
+
+    def test_no_history_declaration_prints_and_binds(self):
+        ticket_id, _, _ = self.make_ticket(git=True)
+        code, out, err = self.run_start(
+            EXECUTOR,
+            extra=["--no-history", "--no-history-reason", "本单是全新实验，无旧稿或旧会话"],
+        )
+        self.assertEqual(0, code, f"stdout={out}\nstderr={err}")
+        self.assertIn("本单全新、无历史", out)
+        self.assertIn("本单是全新实验", out)
+        ticket, _ = self.db_state()
+        self.assertEqual("running", ticket["state"])
+
+    def test_invalid_pack_refused_before_bind_and_leaves_state(self):
+        ticket_id, _, project = self.make_ticket(git=True)
+        pack = self.write_pack(PACK_CONTENT.replace("## 4. 反例与禁止重复的坑", "## 4. 其他说明"))
+        before = self.snapshot()
+        code, out, err = self.run_start(EXECUTOR, extra=["--context-pack", str(pack)])
+        self.assertNotEqual(0, code)
+        self.assertIn("CONTEXT_PACK_INVALID", err + out)
+        self.assertIn("已核对工单，未绑定", out + err)
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse((project / ".worktrees" / ticket_id).exists())
+
+    def test_cross_machine_local_path_only_refused_before_bind(self):
+        ticket_id, _, project = self.make_ticket(git=True)
+        pack = self.write_pack()
+        before = self.snapshot()
+        code, out, err = self.run_start(
+            EXECUTOR, extra=["--context-pack", str(pack), "--cross-machine"]
+        )
+        self.assertNotEqual(0, code)
+        self.assertIn("跨机", err + out)
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse((project / ".worktrees" / ticket_id).exists())
+
+    def test_cross_machine_with_url_prints_address(self):
+        ticket_id, _, _ = self.make_ticket(git=True)
+        pack = self.write_pack()
+        url = "http://192.168.1.20:8765/context-pack.md"
+        code, out, err = self.run_start(
+            EXECUTOR,
+            extra=["--context-pack", str(pack), "--cross-machine", "--context-pack-url", url],
+        )
+        self.assertEqual(0, code, f"stdout={out}\nstderr={err}")
+        self.assertIn(url, out)
+        self.assertIn("复述", out)
+        ticket, _ = self.db_state()
+        self.assertEqual("running", ticket["state"])
+
+
+class OrchestrationOption(Fixture):
+    """开工命令能读到 / 提示编排信息：合规编排表打印 ⑥ 关键字段；坏表绑定前拒绝；未传打印提醒。"""
+
+    def write_orchestration(self, text=ORCH_TABLE):
+        path = self.root / "orchestration.md"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_no_orchestration_flags_prints_reminder_and_binds(self):
+        ticket_id, _, _ = self.make_ticket(git=True)
+        code, out, err = self.run_start(EXECUTOR)
+        self.assertEqual(0, code, f"stdout={out}\nstderr={err}")
+        self.assertIn("⑥ 编排表", out)
+        self.assertIn("编排", out)
+        ticket, _ = self.db_state()
+        self.assertEqual("running", ticket["state"])
+
+    def test_valid_orchestration_prints_task_fields_and_binds(self):
+        ticket_id, _, _ = self.make_ticket(git=True)
+        path = self.write_orchestration()
+        code, out, err = self.run_start(
+            EXECUTOR, extra=["--orchestration", str(path), "--task", "T1"]
+        )
+        self.assertEqual(0, code, f"stdout={out}\nstderr={err}")
+        self.assertIn("⑥ 编排表：", out)
+        self.assertIn(str(path), out)
+        self.assertIn("本任务 T1", out)
+        self.assertIn("结果包与目标：制作 A 镜头字幕", out)
+        self.assertIn("并行组：P1", out)
+        self.assertIn("写域/冲突范围：`out/A/`", out)
+        self.assertIn("依赖：无", out)
+        self.assertIn("回执收件人：coord-1", out)
+        self.assertIn("验收标准：逐句核对字幕", out)
+        self.assertIn("停止 / 失败条件：素材缺失即停", out)
+        self.assertIn("开工提示", out)
+        ticket, attempt = self.db_state()
+        self.assertEqual("running", ticket["state"])
+        self.assertEqual(EXECUTOR, attempt["session_id"])
+
+    def test_single_task_declaration_prints_and_binds(self):
+        ticket_id, _, _ = self.make_ticket(git=True)
+        declaration = "单任务串行声明：本单只有一条任务（启动测试），无并行依赖，无并行组；该任务串行执行。"
+        code, out, err = self.run_start(
+            EXECUTOR, extra=["--single-task-declaration", declaration]
+        )
+        self.assertEqual(0, code, f"stdout={out}\nstderr={err}")
+        self.assertIn("⑥ 编排表：单任务串行声明", out)
+        self.assertIn(declaration, out)
+        ticket, _ = self.db_state()
+        self.assertEqual("running", ticket["state"])
+
+    def test_invalid_orchestration_refused_before_bind_and_leaves_state(self):
+        ticket_id, _, project = self.make_ticket(git=True)
+        bad = ORCH_TABLE.replace("| `out/B/` | 无 | P1 |", "| `out/A/x.png` | 无 | P1 |")
+        path = self.write_orchestration(bad)
+        before = self.snapshot()
+        code, out, err = self.run_start(
+            EXECUTOR, extra=["--orchestration", str(path), "--task", "T1"]
+        )
+        self.assertNotEqual(0, code)
+        self.assertIn("ORCHESTRATION_INVALID", out + err)
+        self.assertIn("写域/产物重叠", err + out)
+        self.assertIn("已核对工单，未绑定", out + err)
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse((project / ".worktrees" / ticket_id).exists())
+
+    def test_missing_task_refused_before_bind(self):
+        ticket_id, _, project = self.make_ticket(git=True)
+        path = self.write_orchestration()
+        before = self.snapshot()
+        code, out, err = self.run_start(
+            EXECUTOR, extra=["--orchestration", str(path)]
+        )
+        self.assertNotEqual(0, code)
+        self.assertIn("ORCHESTRATION_INVALID", out + err)
+        self.assertIn("--task", err + out)
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse((project / ".worktrees" / ticket_id).exists())
 
 
 if __name__ == "__main__":

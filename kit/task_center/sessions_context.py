@@ -22,7 +22,8 @@ def sessions_for(conn, ticket_id, host=None):
     """一张单牵扯到的会话，按 [请求方 → 协调 → 执行 → 验收 → 回执收件人] 顺序。
 
     只答库里真有的东西：空会话标识不产出条目（不生成 `cindy://session/` 这种死链接），
-    `device` 与 `session_state` 来自宿主库的只读查询，宿主库读不到时是 `null` / `unknown`。
+    `device` 优先取中心库 `attempts.executor_device`（远端执行），否则取宿主库只读查询；
+    两处都没有时是 `null`；`session_state` 来自宿主库，读不到时是 `unknown`。
     请求方是一列独立的记录（`tickets.requester_session_id`），不拿协调会话冒充。
     """
     directory = host_sessions() if host is None else host
@@ -30,12 +31,13 @@ def sessions_for(conn, ticket_id, host=None):
                           (ticket_id,)).fetchone()
     items = []
 
-    def add(role, raw, at, source, message_id=None):
+    def add(role, raw, at, source, message_id=None, device_override=None):
         if not isinstance(raw, str) or not raw.strip():
             return
         session_id = raw.strip()
         info = directory.get(session_id) or {}
-        device = info.get("device") or None
+        # 中心库记下的执行设备优先：本机宿主库查不到远端会话时，device 仍取真实 deviceId。
+        device = device_override or info.get("device") or None
         state = info.get("state") or "unknown"
         item = {
             "role": role,
@@ -55,11 +57,12 @@ def sessions_for(conn, ticket_id, host=None):
     if ticket is not None:
         add("requester", ticket["requester_session_id"], ticket["created_at"],
             "tickets.requester_session_id")
-    for row in conn.execute("SELECT coordinator_session_id, session_id, created_at FROM attempts"
-                            " WHERE ticket_id=? ORDER BY rowid", (ticket_id,)):
+    for row in conn.execute("SELECT coordinator_session_id, session_id, executor_device, created_at"
+                            " FROM attempts WHERE ticket_id=? ORDER BY rowid", (ticket_id,)):
         add("coordinator", row["coordinator_session_id"], row["created_at"],
             "attempts.coordinator_session_id")
-        add("executor", row["session_id"], row["created_at"], "attempts.session_id")
+        add("executor", row["session_id"], row["created_at"], "attempts.session_id",
+            device_override=row["executor_device"])
     for row in conn.execute(
             "SELECT r.reviewer_session_id, r.created_at FROM reviews r"
             " JOIN submissions s ON s.id=r.submission_id JOIN attempts a ON a.id=s.attempt_id"

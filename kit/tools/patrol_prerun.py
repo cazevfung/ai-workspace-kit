@@ -12,7 +12,9 @@
   逐字同源；
 - 库 / 会话等待：直接调用 `wait_audit.scan()`；
 - 队列：只读会话库的 `agent_input_queue_snapshots`，排除宿主内部控制条目，只报「哪些会话
-  有几条未消费排队消息」。
+  有几条未消费排队消息」；
+- 派发包台账：只读汇总 `dispatch_ledger.scan_packs()`（超期未回执与交付落点核验失败），
+  不替代独立命令 `check_dispatch_packs.py`，不改变预检退出码与回退语义。
 
 **它不是判定者，报绿也不等于巡检通过。** 预检进程退出码只表示「预检本身有没有取齐现场」：
 
@@ -53,7 +55,8 @@ for _path in (ROOT, TOOLS):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
-import idle_watch  # noqa: E402  (先补 sys.path 再导入)
+import dispatch_ledger  # noqa: E402  (先补 sys.path 再导入)
+import idle_watch  # noqa: E402
 import next_action  # noqa: E402
 import wait_audit  # noqa: E402
 
@@ -216,7 +219,7 @@ def gather(sessions_conn, ticket_conn, ticket_path, workdirs, *,
            now_ms=None, wait_minutes=30.0, stalled_minutes=120.0,
            since_hours=idle_watch.DEFAULT_SINCE_HOURS, include_history=False,
            project_id=None, cwd=None, pause_path=None,
-           idle_minutes=wait_audit.SESSION_IDLE_MINUTES) -> dict:
+           idle_minutes=wait_audit.SESSION_IDLE_MINUTES, packs_dir=None) -> dict:
     """在给定的只读连接上把本轮现场一次取齐（判据全部来自原模块）。
 
     `now_ms` / `now` 可显式传：用例据同一时刻对拍预检与原始命令，不靠两次现取 now
@@ -244,6 +247,12 @@ def gather(sessions_conn, ticket_conn, ticket_path, workdirs, *,
     )
     audit_exit = 1 if audit_result["hits"] else 0
     queue = queue_snapshot(sessions_conn)
+    packs = dispatch_ledger.scan_packs(
+        packs_dir,
+        now_ms=now_ms,
+        include_alert=False,
+        http_timeout=2.0,
+    )
     return {
         "schema": 1,
         "precheck": "ok",
@@ -267,6 +276,7 @@ def gather(sessions_conn, ticket_conn, ticket_path, workdirs, *,
         },
         "wait_audit": {**audit_result, "exit_code": audit_exit},
         "queue": queue,
+        "dispatch_packs": {**packs, "exit_code": packs["exit_code"]},
     }
 
 
@@ -517,6 +527,14 @@ def render_human(result: dict) -> str:
         f"wait_audit：退出码将是 {audit['exit_code']}；"
         + wait_audit.summary_line(audit)
     )
+    packs = result.get("dispatch_packs") or {}
+    if packs:
+        lines.append(
+            f"派发包台账：退出码将是 {packs.get('exit_code')}；"
+            + dispatch_ledger.summary_line(packs)
+        )
+        for line in dispatch_ledger.finding_lines(packs):
+            lines.append("  " + line)
     if queue["available"]:
         lines.append(
             f"队列：{len(queue['sessions'])} 个会话有未消费的排队消息"
@@ -599,6 +617,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="历史窗口（默认 24，与 idle_watch 相同）")
     parser.add_argument("--include-history", action="store_true",
                         help="连关单/超窗口的历史条目一并列出（仍不计入退出码）")
+    parser.add_argument("--packs-dir", default=None, metavar="PATH",
+                        help="主持直发派发包根目录；默认主检出 .data/untracked/dispatch-packs")
     parser.add_argument("--now-ms", type=int, default=None, metavar="MS",
                         help="覆盖预检使用的时间戳（毫秒，仅用于同一快照对拍，不改变判据）")
     parser.add_argument("--verify", action="store_true",
@@ -650,6 +670,7 @@ def main(argv: list[str] | None = None) -> int:
             project_id=args.project,
             cwd=Path.cwd(),
             pause_path=args.pause_file,
+            packs_dir=args.packs_dir,
         )
     except Exception as exc:  # 预检任何失败都回退原路径，不让失败长成结论
         return _fail_and_fallback(str(exc), args, ticket_path, sessions_path, workdirs)

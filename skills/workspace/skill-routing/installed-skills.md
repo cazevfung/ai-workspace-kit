@@ -67,9 +67,72 @@
 | xdoa-skill | 本机通用 | 明确不接 | 公司事务面：OA、VPN、账号、会议室、审批流 | 公司行政事务 |
 | cindy-plugin-creator | Cindy 托管 | 明确不接 | 工具环境面：Cindy 插件（ghost）的开发与发布 | 插件不是 skill，本工作区 30 节点无对应 |
 | cindy-theme-creator | Cindy 托管 | 明确不接 | 工具环境面：Cindy 主题包与外观 | 纯外观配置 |
+| cindy-task-links | 本机通用 | 明确不接 | 任务链接面：Cindy 任务 deeplink 与共享任务链接的读取和生成 | 会话链接工具，不是本工作区判断节点 |
+| heartopia-community-graphics | 本机通用 | 明确不接 | 心动小镇社区图形面：社区长图、活动封面、获奖名单与活动日历 | 社区图形生产，不是本工作区判断节点 |
 | pr | Cindy 托管 | 明确不接 | 代码托管面：GitHub PR 从分支到合并的流程 | 本工作区不做 push 与 PR，合并走 N22 |
-| video-jerky-repair | 本机通用 | 明确不接 | 视频后期修复项目面（`D:/video-jerky-lab`）：卡顿/掉帧/帧率低的病因分诊与按病因选方案 | 31 个判断节点里没有视频后期修复的归口；它只在召回到「卡顿/掉帧/帧率低」这类请求时用 |
+| video-jerky-repair | 本机通用 | 明确不接 | 视频后期修复项目面（`D:/heartopia-video`）：卡顿/掉帧/帧率低的病因分诊与按病因选方案 | 31 个判断节点里没有视频后期修复的归口；它只在召回到「卡顿/掉帧/帧率低」这类请求时用 |
 | skill-routing | 本仓库 | 接入 | N01 N02 N03 N04 N05 N06 N07 N08 N09 N10 N11 N12 N13 N14 N15 N16 N17 N18 N19 N20 N21 N22 N23 N24 N25 N26 N27 N28 N29 N30 N31 | 入口本身：所有节点的归口都要先经它查出来；它不替代任何节点的 skill |
+| aaa-visual-dispatch | 本机通用 | 明确不接 | 视觉生产远程执行面：把图像/视频重活派给另一台 Windows 电脑 A-AAA | 跨机视觉任务调度，不参与工单流程 |
+| ai-workspace-kit-release | 本机通用 | 明确不接 | 套件发布面（`D:/ai-workspace-kit`）：同步工作区、脱敏、升版、自检与发 GitHub Release | 发布流程，不是本工作区判断节点 |
+| creator-monthly-settle | 本机通用 | 明确不接 | 内容运营业务面：心动小镇创作者月度费用决算表填写 | 业务表操作，不是本工作区判断节点 |
+| feishu-document-review-comments | 本机通用 | 明确不接 | 文档协作面：飞书文档正文选区与画板文本框的局部批注写入与回读 | 文档批注手段，不参与工单流程 |
+| harmony-device-verify | 本机通用 | 明确不接 | 鸿蒙客户端项目面（`D:/cindy-harmony-app`）：构建、验戳、装真机与上机验收 | 项目设备验证，不是本工作区判断节点 |
+| heartopia-account-copy | 本机通用 | 明确不接 | 心动小镇运营业务面：正式服/内网测试服玩家存档复制与导号 | 业务账号操作，不是本工作区判断节点 |
+| heartopia-activity-banner | 本机通用 | 明确不接 | 心动小镇运营业务面：游戏内活动 banner 与活动跳转配置 | GM 后台业务配置，不是本工作区判断节点 |
+| heartopia-android-resource-extractor | 本机通用 | 明确不接 | 心动小镇包体分析面：Android APKS/AAB/APK 配置资源提取与校验 | 包体资源分析工具，不是本工作区判断节点 |
+| heartopia-announcement-localization | 本机通用 | 明确不接 | 心动小镇公告业务面：公告、功能与 H5 多语言本地化协作表 | 本地化协作流程，不是本工作区判断节点 |
+| heartopia-announcement-merge | 本机通用 | 明确不接 | 心动小镇公告业务面：12 语言近期版本活动公告合并与对照表 | 公告合并操作，不是本工作区判断节点 |
+| heartopia-announcement-prompt | 本机通用 | 明确不接 | 心动小镇公告业务面：公告 Excel 审校与 GM 后台配置 Prompt | 公告配置准备，不是本工作区判断节点 |
+| heartopia-announcement-review | 本机通用 | 明确不接 | 心动小镇公告业务面：公告草稿事实、范围与措辞审校 | 专项文案审校，不是本工作区判断节点 |
+| heartopia-announcement-writing | 本机通用 | 明确不接 | 心动小镇公告业务面：维护、活动、庆典、联动、卡池公告与补偿邮件文案 | 专项文案撰写，不是本工作区判断节点 |
+| heartopia-art-assets | 本机通用 | 明确不接 | 心动小镇美术素材面：从 PC 正式服/海外服/stage 包查找并导出图标、贴图等素材 | 美术素材提取，不是本工作区判断节点 |
+| heartopia-bgm-scoring | 本机通用 | 明确不接 | 内容生产项目面：心动小镇前瞻视频 BGM 配乐点与 Suno prompt | 专项内容生产，不是本工作区判断节点 |
+| heartopia-bot-output | 本机通用 | 明确不接 | 运营 Bot 输出面：飞书排版与本轮授权下的披露检查 | Bot 输出规范，不是本工作区判断节点 |
+| heartopia-compensation-expert | 本机通用 | 明确不接 | 心动小镇客服补偿业务面：事故影响核查与补偿方案制定 | 业务补偿方案，不是本工作区判断节点 |
+| heartopia-customer-service | 本机通用 | 明确不接 | 心动小镇客服业务面：客服原单、玩家往返、附件与反馈名单查询 | 客服数据查询，不是本工作区判断节点 |
+| heartopia-festival-push | 本机通用 | 明确不接 | 心动小镇运营推送面：海外庆典与潮流季 XDS 精准触达推送 | 运营推送配置，不是本工作区判断节点 |
+| heartopia-gacha-audit | 本机通用 | 明确不接 | 心动小镇数值核查面：玩家抽卡日志与导出配置表核对 | 业务数据审计，不是本工作区判断节点 |
+| heartopia-gacha-disclosure-html | 本机通用 | 明确不接 | 心动小镇官网内容面：卡池概率公示 HTML 生成、核对与配置 | 官网概率公示，不是本工作区判断节点 |
+| heartopia-gacha-probability-export | 本机通用 | 明确不接 | 心动小镇运营导出面：多语言抽卡概率工作簿生成与刷新 | 概率表导出，不是本工作区判断节点 |
+| heartopia-gm-announcement-config | 本机通用 | 明确不接 | 心动小镇 GM 后台业务面：公告、列表排序、维护与闪断跑马灯配置 | GM 后台写入，不是本工作区判断节点 |
+| heartopia-gm-backend | 本机通用 | 明确不接 | 心动小镇 GM 后台业务面：后台入口、区服映射、表单参数与接口检索 | GM 后台目录，不是本工作区判断节点 |
+| heartopia-gm-mail-config | 本机通用 | 明确不接 | 心动小镇 GM 后台业务面：站内信与补偿邮件创建、核查、导出与误删 | GM 后台邮件操作，不是本工作区判断节点 |
+| heartopia-gm-player-operations | 本机通用 | 明确不接 | 心动小镇 GM 后台业务面：玩家快照、昵称处罚、资源扣除与服务器命令 | GM 后台玩家操作，不是本工作区判断节点 |
+| heartopia-item-loss-audit | 本机通用 | 明确不接 | 心动小镇玩家物品核查面：回档/崩溃物品损失与流水 Excel 导出 | 业务数据审计，不是本工作区判断节点 |
+| heartopia-jira-announcement | 本机通用 | 明确不接 | 心动小镇公告业务面：Jira 版本工单筛选与闪断更新公告生成 | 公告生产流程，不是本工作区判断节点 |
+| heartopia-online-issue-triage | 本机通用 | 明确不接 | 心动小镇线上问题运营面：已知问题、优化与功能看板维护 | 运营看板维护，不是本工作区判断节点 |
+| heartopia-p4-assets | 本机通用 | 明确不接 | 心动小镇美术资源面：Perforce 美术库只读定位与下载 | 美术资源获取，不是本工作区判断节点 |
+| heartopia-pioneer-operations | 本机通用 | 明确不接 | 心动小镇先行服运营面：先行服/新商务服导号、名单增删与资格核对 | 先行服业务操作，不是本工作区判断节点 |
+| heartopia-query | 本机通用 | 明确不接 | 心动小镇查询证据面：来源选择、标识时间版本核验与补证收敛 | 业务查询证据标准，不是本工作区判断节点 |
+| heartopia-recharge-miscredit-audit | 本机通用 | 明确不接 | 心动小镇充值核查面：充错角色核对、到账与消耗检查、转移判断 | 业务订单审计，不是本工作区判断节点 |
+| heartopia-redemption-code-config | 本机通用 | 明确不接 | 心动小镇兑换码业务面：TapTap 建码、GM 站内信映射与码表留档 | 业务配置流程，不是本工作区判断节点 |
+| heartopia-resource-extractor | 本机通用 | 明确不接 | 心动小镇包体分析面：PC 客户端资源、配置表与本地化提取 | 包体资源提取，不是本工作区判断节点 |
+| heartopia-security-cheat-review | 本机通用 | 明确不接 | 心动小镇安全业务面：外挂/脚本数据特征与行为证据核查 | 安全证据复核，不是本工作区判断节点 |
+| heartopia-security-mail | 本机通用 | 明确不接 | 心动小镇安全业务面：安全警告邮件文案选取与导出 | 安全邮件文案，不是本工作区判断节点 |
+| heartopia-security-operations | 本机通用 | 明确不接 | 心动小镇安全业务面：违规举报分流、处置方案与台账 | 安全运营总入口，不是本工作区判断节点 |
+| heartopia-security-photo-review | 本机通用 | 明确不接 | 心动小镇安全业务面：名片、头像等展示照片逐图逐局部复核 | 照片违规复核，不是本工作区判断节点 |
+| heartopia-season-pack-submission | 本机通用 | 明确不接 | 心动小镇内购业务面：潮流季/庆典赛季礼包商品配置与提审 | 商业化配置，不是本工作区判断节点 |
+| heartopia-script-writing | 本机通用 | 明确不接 | 内容生产项目面：心动小镇社区视频与直播台词脚本撰写 | 专项文案写作，不是本工作区判断节点 |
+| heartopia-skill-agent-design | 本机通用 | 明确不接 | 心动小镇 Skill/Bot 维护面：工作指引分层、渐进加载、证据收敛与发布验收 | 业务技能维护，不是本工作区判断节点 |
+| heartopia-staff-benefits | 本机通用 | 明确不接 | 心动小镇司内福利业务面：月度福利名单核对去重与 GM 邮件 | 内部福利汇总，不是本工作区判断节点 |
+| heartopia-stage-gm | 本机通用 | 明确不接 | 心动小镇 stage 客户端面：编辑器内 Unity MCP GM 命令与运行时工具 | 调试环境操作，不是本工作区判断节点 |
+| heartopia-store-pitch-deck | 本机通用 | 明确不接 | 心动小镇商店推荐内容面：苹果 App Store 推荐 PPT 制作与核验 | 商业材料制作，不是本工作区判断节点 |
+| heartopia-theme-pose-key-visual | 本机通用 | 明确不接 | 心动小镇主视觉生成面：主题 Pose 主视觉图生成 | 图像生成产出，不是本工作区判断节点 |
+| heartopia-tpose-outfit-views | 本机通用 | 明确不接 | 心动小镇角色展示面：服装穿戴效果三视图生成 | 图像生成产出，不是本工作区判断节点 |
+| heartopia-ugc-operations | 本机通用 | 明确不接 | 心动小镇 UGC 运营面：玩家 UGC 删除、恢复与展示重置 | GM 后台内容操作，不是本工作区判断节点 |
+| heartopia-version-announcement | 本机通用 | 明确不接 | 心动小镇公告业务面：庆典/版本公告撰写与审校 | 专项文案撰写，不是本工作区判断节点 |
+| heartopia-version-content-sync | 本机通用 | 明确不接 | 心动小镇版本同步面：EP 版本重点内容同步稿与 HTML 排期 | 版本内容同步文档，不是本工作区判断节点 |
+| heartopia-version-schedule | 本机通用 | 明确不接 | 心动小镇排期业务面：版本活动与卡池起止确认、发行日历与台账 | 版本排期确认，不是本工作区判断节点 |
+| heartopia-weather-planning | 本机通用 | 明确不接 | 心动小镇天气规划面：围绕版本排期、活动与节日的特殊天气提案与飞书表 | 版本天气规划，不是本工作区判断节点 |
+| heartopia-wechat-article | 本机通用 | 明确不接 | 心动小镇公众号业务面：公众号推文图文版卡面表 | 专项文案排版，不是本工作区判断节点 |
+| heartopia-weekly-report | 本机通用 | 明确不接 | 心动小镇运营报告面：国服/海外运营周报生成 | 周报写作，不是本工作区判断节点 |
+| psd-longimage-surgery | 本机通用 | 明确不接 | 内容生产项目面：现成 PSD/PSB 换色、去元素、长图切图与文字包装 | 图像后期产出，不是本工作区判断节点 |
+| tapdb-data-analysis | 本机通用 | 明确不接 | TapDB 数据平台面：游戏指标、事件、分群与报表查询 | 数据平台查询，不是本工作区判断节点 |
+| team-collaboration-feishu-meeting | 本机通用 | 明确不接 | 团队协作会议面：飞书会议日程、邀请、会议室预订与权限核对 | 会议协作，不是本工作区判断节点 |
+| video-post-ops | 本机通用 | 明确不接 | 视频后期项目面：拼接合成、换音轨、局部模糊、压缩与快剪 | 视频后期处理，不是本工作区判断节点 |
+| video-subtitle-srt | 本机通用 | 明确不接 | 视频后期项目面：字幕转写、断句、时间轴重对与压字幕 | 字幕处理，不是本工作区判断节点 |
+| lan-file-drop | 本机通用 | 明确不接 | 工具环境面：本机局域网临时传文件与固定收件目录（LocalSend CLI 与 `{{WORKSPACE}}\.data\inbox`） | 文件收发工具，不参与本工作区 31 个判断节点与工单流程 |
+| heartopia-video-data | 本机通用 | 明确不接 | 心动小镇运营数据查询面：抖音/快手/小红书视频与作品（PGC/UGC）数据来源、导出窗口与「最新」口径 | 业务数据查询，不是本工作区判断节点 |
 
 ## 维护规则
 

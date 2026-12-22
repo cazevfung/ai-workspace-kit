@@ -212,6 +212,206 @@ def diagnose(path: str, dup_thresh: float, fps_hint: float | None) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# 逐镜头策略计划（--plan）
+# ---------------------------------------------------------------------------
+
+STRATEGIES = ("rife", "decimate_then_rife", "inplace_fill",
+              "static_repeat", "noise_repeat")
+
+
+def load_gray_sequence(path: str, width: int = 160, height: int = 90):
+    """把整段视频解成低分辨率灰度帧序列（uint8，n×H×W）。"""
+    if np is None:
+        sys.exit("--plan 需要 numpy，请先 pip install numpy")
+    cmd = [need("ffmpeg"), "-v", "error", "-i", path, "-an", "-sn",
+           "-vf", f"scale={width}:{height}:flags=area,format=gray",
+           "-f", "rawvideo", "-pix_fmt", "gray", "-"]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    raw = p.stdout.read()
+    err = p.stderr.read().decode("utf-8", "replace").strip()
+    p.wait()
+    if p.returncode != 0:
+        sys.exit(f"ffmpeg 解码失败：{err}")
+    n = len(raw) // (width * height)
+    if n <= 0:
+        sys.exit(f"{path} 解不出视频帧")
+    return np.frombuffer(raw[:n * width * height], dtype=np.uint8).reshape(n, height, width)
+
+
+def _runs(flags: list[bool]) -> list[int]:
+    return run_lengths(flags)
+
+
+def _shot_metrics(x, dup_thresh: float = 0.35) -> dict:
+    """单镜头特征：全部在低分辨率灰度序列上计算，输出可人工复核的数字。"""
+    n = int(x.shape[0])
+    if n < 2:
+        return {
+            "dup_ratio": 1.0 if n == 1 else 0.0,
+            "duplicates_short_ratio": 0.0, "duplicates_long_ratio": 0.0,
+            "motion": 0.0, "static_pixel_ratio": 1.0,
+            "noise_frac": 0.0, "smooth_frac": 0.0, "noise_ac": 0.0,
+            "spatial_high_freq": 0.0, "has_high_contrast_static": False,
+            "motion_dup_slots": 0, "motion_dup_ratio": 0.0,
+            "paired_ratio": 0.0, "strategy": "static_repeat",
+        }
+    xf = x.astype(np.float32)
+    d = np.abs(np.diff(xf, axis=0)).mean(axis=(1, 2))
+    flags = [float(v) < dup_thresh for v in d]
+    rl = _runs(flags)
+    dups = [i for i, f in enumerate(flags) if f]
+    total_d = max(1, len(d))
+    dup_ratio = len(dups) / total_d
+    short = sum(1 for i in dups if rl[i] <= 4)
+    long_ = sum(1 for i in dups if rl[i] >= 5)
+    short_ratio = short / len(dups) if dups else 0.0
+    long_ratio = long_ / len(dups) if dups else 0.0
+    motion = float(d.mean()) if len(d) else 0.0
+
+    # 运动中的重复帧（拍二/掉帧）：diff 很小，但局部邻域在运动
+    motion_dup_slots = 0
+    for i, v in enumerate(d):
+        if v >= 0.5:
+            continue
+        lo, hi = max(0, i - 8), min(len(d), i + 9)
+        neigh = np.concatenate([d[lo:i], d[i + 1:hi]])
+        local_med = float(np.median(neigh)) if len(neigh) else 0.0
+        if local_med >= 1.5:
+            motion_dup_slots += 1
+    motion_dup_ratio = motion_dup_slots / total_d
+
+    # 成对复制：60 fps 容器里每两张同一帧（0-1、2-3 …）
+    pair_a = xf[0::2]
+    pair_b = xf[1::2]
+    m_pairs = min(len(pair_a), len(pair_b))
+    if m_pairs:
+        pd = np.abs(pair_b[:m_pairs] - pair_a[:m_pairs]).mean(axis=(1, 2))
+        paired_ratio = float((pd < dup_thresh).mean())
+    else:
+        paired_ratio = 0.0
+
+    # 逐像素时间统计：噪声 vs 平滑运动
+    if n >= 4:
+        mean = xf.mean(axis=0)
+        dev = xf - mean
+        var = (dev * dev).mean(axis=0)
+        std = np.sqrt(var + 1e-6)
+        ac = (dev[:-1] * dev[1:]).mean(axis=0) / (var + 1e-6)
+        changing = std > 10.0
+        noise_frac = float((changing & (ac < 0.15)).mean())
+        smooth_frac = float((changing & (ac > 0.5)).mean())
+        noise_ac = float(ac[changing].mean()) if changing.any() else 0.0
+        static_mask = np.abs(np.diff(xf, axis=0)) < 1.5
+        static_pixel_ratio = float(static_mask.mean())
+        # 高对比静态层：多数时间不变、且空间细节明显（字幕/UI/LOGO）
+        temporal_range = xf.max(axis=0) - xf.min(axis=0)
+        mid = xf[n // 2]
+        lap = np.abs(4 * mid[1:-1, 1:-1] - mid[:-2, 1:-1] - mid[2:, 1:-1]
+                     - mid[1:-1, :-2] - mid[1:-1, 2:])
+        spatial_high_freq = float(lap.mean())
+        static_pixels = temporal_range < 8.0
+        inner_static = static_pixels[1:-1, 1:-1]
+        high_contrast_static = bool(float((inner_static & (lap > 12.0)).mean()) >= 0.002)
+    else:
+        noise_frac = smooth_frac = noise_ac = 0.0
+        static_pixel_ratio = 1.0
+        spatial_high_freq = 0.0
+        high_contrast_static = False
+
+    if dup_ratio >= 0.85 and motion < 1.0:
+        strategy = "static_repeat"
+    elif paired_ratio >= 0.85 and dup_ratio >= 0.40:
+        strategy = "decimate_then_rife"
+    elif (noise_frac >= 0.12 and noise_ac <= 0.30
+          and smooth_frac <= 0.20 and spatial_high_freq >= 30.0):
+        strategy = "noise_repeat"
+    elif motion_dup_slots > 0 and motion >= 1.5:
+        strategy = "inplace_fill"
+    else:
+        strategy = "rife"
+
+    return {
+        "dup_ratio": round(dup_ratio, 4),
+        "duplicates_short_ratio": round(short_ratio, 4),
+        "duplicates_long_ratio": round(long_ratio, 4),
+        "motion": round(motion, 3),
+        "static_pixel_ratio": round(static_pixel_ratio, 4),
+        "noise_frac": round(noise_frac, 4),
+        "smooth_frac": round(smooth_frac, 4),
+        "noise_ac": round(noise_ac, 4),
+        "spatial_high_freq": round(spatial_high_freq, 2),
+        "has_high_contrast_static": high_contrast_static,
+        "motion_dup_slots": int(motion_dup_slots),
+        "motion_dup_ratio": round(motion_dup_ratio, 4),
+        "paired_ratio": round(paired_ratio, 4),
+        "strategy": strategy,
+    }
+
+
+def _find_shot_cuts(path: str, fps: float, n_frames: int) -> list[int]:
+    """硬切起点帧号（scene 阈值 0.2、最小间隔 6 帧）；失败时退化为无切点。"""
+    try:
+        from rife_cutaware import detect_cuts
+        cuts = detect_cuts(path, fps, n_frames, 0.2, 6)
+        return [int(c["frame"]) for c in cuts if 0 < int(c["frame"]) < n_frames]
+    except Exception:
+        return []
+
+
+def build_plan(path: str, dup_thresh: float = 0.35,
+               fps_hint: float | None = None) -> dict:
+    """逐镜头策略计划：source 事实 + shots[]（五种策略之一）。"""
+    if not os.path.exists(path):
+        sys.exit(f"文件不存在：{path}")
+    st = probe_stream(path)
+    num, den = (st.get("avg_frame_rate") or st.get("r_frame_rate") or "0/1").split("/")
+    avg_fps = float(num) / float(den) if float(den or 0) else 0.0
+    num, den = (st.get("r_frame_rate") or "0/1").split("/")
+    r_fps = float(num) / float(den) if float(den or 0) else 0.0
+    fps = round(avg_fps or r_fps or (fps_hint or 25.0), 3)
+
+    seq = load_gray_sequence(path)
+    n = int(seq.shape[0])
+    cuts = _find_shot_cuts(path, fps, n)
+    bounds = [0] + [c for c in cuts if 0 < c < n] + [n]
+    bounds = sorted(set(bounds))
+
+    shots = []
+    for idx in range(len(bounds) - 1):
+        start, end = bounds[idx], bounds[idx + 1] - 1
+        if end < start:
+            continue
+        m = _shot_metrics(seq[start:end + 1], dup_thresh)
+        shot = {
+            "index": idx,
+            "start_frame": int(start),
+            "end_frame": int(end),
+            "start_time_s": round(start / fps, 4),
+            "end_time_s": round((end + 1) / fps, 4),
+            "hard_cut_start": bool(idx > 0),
+        }
+        shot.update(m)
+        shots.append(shot)
+
+    whole = _shot_metrics(seq, dup_thresh)
+    paired = whole["paired_ratio"]
+    content_fps = round(fps / 2.0, 3) if paired >= 0.85 else fps
+    return {
+        "source": {
+            "path": os.path.abspath(path),
+            "container_fps": fps,
+            "content_fps": content_fps,
+            "total_frames": n,
+            "paired_ratio": paired,
+            "width": st.get("width"),
+            "height": st.get("height"),
+            "duration_s": round(n / fps, 4),
+        },
+        "shots": shots,
+    }
+
+
 def main() -> int:
     try:  # Windows 控制台默认不是 UTF-8，中文说明会变乱码
         sys.stdout.reconfigure(encoding="utf-8")
@@ -222,9 +422,15 @@ def main() -> int:
     ap.add_argument("--dup-thresh", type=float, default=0.35,
                     help="相邻两帧平均绝对差低于该值算重复帧（默认 0.35）")
     ap.add_argument("--fps-hint", type=float, default=None)
+    ap.add_argument("--plan", action="store_true",
+                    help="输出逐镜头策略计划：source 事实 + shots[]（strategy 取 "
+                         "rife / decimate_then_rife / inplace_fill / static_repeat / noise_repeat）")
     ap.add_argument("--pretty", action="store_true")
     a = ap.parse_args()
     result = diagnose(a.video, a.dup_thresh, a.fps_hint)
+    if a.plan:
+        plan = build_plan(a.video, a.dup_thresh, a.fps_hint)
+        result.update(plan)
     print(json.dumps(result, ensure_ascii=False,
                      indent=2 if a.pretty else None))
     return 0

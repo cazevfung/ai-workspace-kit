@@ -11,6 +11,13 @@ icon 不能用、这次不要贴 PSD」这种现场；把整条消息交给机�
 - **现场段（人写）**：黄金圈 Why / How / What + 「最容易做歪的地方」，由协调会话
   写成一份文件、用 `--context` 传进来，工具把它**原样接在骨架段后面**，中间一条
   分隔线。派单方写什么，执行会话就看到什么，工具一个字都不改、也不润色。
+- **任务编排表（PRD-001 v0.25 §22）**：传 `--orchestration <编排表> --task <任务编号>` 时校验固定字段与并行组冲突（失败非零退出、stdout 零字节），合格时自动注入本任务的结果包 / 并行组 / 写域冲突范围 / 依赖 / 回执 / 验收与开工提示；单任务简单派发可用 `--single-task-declaration "单任务串行声明：…"`；不传编排参数时按旧路径可用。校验只判结构与可机械检查的冲突，不判语义质量。
+- **上下文包（PRD-001 v0.24 §21）**：用 `--context-pack` 传结构合格的上下文包（完整八块或
+  `--mini-pack` 的第 1/2/4/7/8 节），或用 `--no-history --no-history-reason` 显式声明本单全新、
+  无历史；两者都没有、或结构不合格（缺节、空节、裸占位、缺反例与坑、参考会话索引没写
+  「看什么、别学什么」）时非零退出、stdout 零字节、stderr 点名原因。有合规包时自动注入
+  上下文包指针与开工复述要求；`--cross-machine` 要求同时给 `--context-pack-url` 或
+  `--context-pack-summary`（只给本机 `.data` 路径不算交付）。校验只判结构，不保证语义质量。
 
 为什么只校验、不生成现场段：机器能判的只有「在不在、空不空、是不是纯指针」，
 判不了 Why 写得好不好——那句「Why 必须能改变执行中的判断」是验收会话判的
@@ -62,6 +69,8 @@ import sys
 from pathlib import Path
 
 import brief_gate
+import context_pack
+import orchestration
 from notice_payload import (
     PayloadError,
     default_ticket_db,
@@ -494,7 +503,12 @@ def render(ticket, project_root, repo_kind, raw_context, auto_lines):
     return skeleton + auto_lines + [CONTEXT_SEPARATOR, raw_context.rstrip("\n")]
 
 
-def build(db_path, ticket_id, project_id, context_path, brief_path=None):
+def build(db_path, ticket_id, project_id, context_path, brief_path=None,
+          context_pack_file=None, mini_pack=False, no_history=False,
+          no_history_reason=None, cross_machine=False, context_pack_url=None,
+          context_pack_summary=None, orchestration_file=None, task_id=None,
+          single_task_declaration=None, orchestration_url=None,
+          orchestration_summary=None):
     """把骨架段与现场段算出来；任何一处不满足都抛 `PayloadError`，不返回半条。"""
     if not ticket_id:
         raise PayloadError("必须先给工单号：--ticket <单号>")
@@ -515,6 +529,31 @@ def build(db_path, ticket_id, project_id, context_path, brief_path=None):
         raise PayloadError(f"--context 文件读不出来：{context_path}（{exc}）") from exc
     sections = check_context(raw)
     brief = load_brief(brief_path)
+    try:
+        pack_info = context_pack.validate_options(
+            context_pack=context_pack_file,
+            mini_pack=mini_pack,
+            no_history=no_history,
+            no_history_reason=no_history_reason,
+            cross_machine=cross_machine,
+            context_pack_url=context_pack_url,
+            context_pack_summary=context_pack_summary,
+            require=True,
+        )
+    except context_pack.ContextPackError as exc:
+        raise PayloadError(str(exc)) from exc
+    try:
+        orch_info = orchestration.validate_options(
+            orchestration_file=orchestration_file,
+            task_id=task_id,
+            single_task_declaration=single_task_declaration,
+            cross_machine=cross_machine,
+            orchestration_url=orchestration_url,
+            orchestration_summary=orchestration_summary,
+            require=False,
+        )
+    except orchestration.OrchestrationError as exc:
+        raise PayloadError(str(exc)) from exc
 
     conn, how = read_only(db_path)
     try:
@@ -546,6 +585,9 @@ def build(db_path, ticket_id, project_id, context_path, brief_path=None):
     auto_lines = render_auto(prd_path, version_line, entries, links, merged)
     if brief is not None:
         auto_lines = auto_lines + render_brief(brief)
+    auto_lines = auto_lines + context_pack.render_injection(pack_info)
+    if orch_info is not None:
+        auto_lines = auto_lines + orchestration.render_injection(orch_info)
     lines = render(ticket, project_root, repo_kind, raw, auto_lines)
     payload = {
         "ticket": ticket_id,
@@ -567,6 +609,25 @@ def build(db_path, ticket_id, project_id, context_path, brief_path=None):
         "sections": sections,
         "lines": lines,
         "read_mode": how,
+        "context_pack": {
+            "mode": pack_info["mode"],
+            "label": pack_info["label"],
+            "path": pack_info["path"],
+            "url": pack_info["url"],
+            "summary": pack_info["summary"],
+            "no_history_reason": pack_info["no_history_reason"],
+            "cross_machine": pack_info["cross_machine"],
+            "mini": pack_info["mini"],
+        },
+        "orchestration": None if orch_info is None else {
+            "mode": orch_info["mode"],
+            "label": orch_info["label"],
+            "path": orch_info["path"],
+            "task": orch_info["task"],
+            "declaration": orch_info["declaration"],
+            "url": orch_info["url"],
+            "summary": orch_info["summary"],
+        },
     }
     if brief is not None:
         payload["brief_path"] = brief["display_path"]
@@ -593,12 +654,28 @@ def main(argv=None):
                         help="中心库路径（默认主检出那份；在 .worktrees/<工单号>/ 里跑也能找到）")
     parser.add_argument("--brief", default=None,
                         help="方案简报文件；传入后自动在自动段注入路径与 §1/§4/§5 原文")
+    context_pack.add_arguments(parser)
+    orchestration.add_arguments(parser)
     parser.add_argument("--json", action="store_true", help="输出一段 JSON，给机器读")
     args = parser.parse_args(argv)
 
     db_path = Path(args.db) if args.db else default_ticket_db()
     try:
-        payload = build(db_path, args.ticket, args.project, args.context, args.brief)
+        payload = build(
+            db_path, args.ticket, args.project, args.context, args.brief,
+            context_pack_file=args.context_pack,
+            mini_pack=args.mini_pack,
+            no_history=args.no_history,
+            no_history_reason=args.no_history_reason,
+            cross_machine=args.cross_machine,
+            context_pack_url=args.context_pack_url,
+            context_pack_summary=args.context_pack_summary,
+            orchestration_file=args.orchestration,
+            task_id=args.task,
+            single_task_declaration=args.single_task_declaration,
+            orchestration_url=args.orchestration_url,
+            orchestration_summary=args.orchestration_summary,
+        )
     except PayloadError as exc:
         # 只写 stderr：stdout 空着，才不会有人把半条消息贴出去。
         print(f"错误：{exc}", file=sys.stderr)

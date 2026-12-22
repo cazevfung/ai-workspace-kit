@@ -368,5 +368,109 @@ class RelocateProjectTest(RegistryCase):
         self.assertEqual(Path(self.moved).resolve(), Path(details[0]["root"]).resolve())
 
 
+class ArchiveProjectTest(RegistryCase):
+    """项目归档（AW-234）：真归档态、新建与领取都被拒、历史照常可读。
+
+    归档态记在 `archive_project` 的成功事件里，`list_projects` 从它还原；没有新列，
+    所以归档旧项目时不会把还没合入新代码的 master 挡在 SCHEMA_MISMATCH。
+    这一组锁四件事：列表能区分已归档与未归档；已归档项目 create_ticket 与 claim_ticket
+    都被拒且说明原因；未归档项目照常；重复归档、未知项目与空理由被拒且不写任何东西。
+    """
+
+    def project_item(self, project_id):
+        items = self.ok("list_projects")["items"]
+        return [item for item in items if item["project_id"] == project_id][0]
+
+    def claim(self, ticket_id="t1", coordinator="coord-1", project="alpha"):
+        return self.call("claim_ticket", {
+            "project_id": project, "ticket_id": ticket_id, "expected_revision": 1,
+            "coordinator_session_id": coordinator,
+        })
+
+    def test_archive_marks_only_the_target_project_and_records_reason(self):
+        self.ok("register_project", {"project_id": "beta", "name": "乙", "root": str(self.beta)})
+        result = self.ok("archive_project", {"project_id": "alpha", "reason": "已并入 skill-studio，冻结"})
+        self.assertEqual("alpha", result["project_id"])
+        self.assertTrue(result["archived"])
+        self.assertEqual("已并入 skill-studio，冻结", result["reason"])
+        self.assertTrue(result["archived_at"])
+        alpha, beta = self.project_item("alpha"), self.project_item("beta")
+        self.assertTrue(alpha["archived"])
+        self.assertEqual("已并入 skill-studio，冻结", alpha["archive_reason"])
+        self.assertEqual(result["archived_at"], alpha["archived_at"])
+        self.assertFalse(beta["archived"])
+        self.assertIsNone(beta["archived_at"])
+        self.assertIsNone(beta["archive_reason"])
+        # 归档落一条成功事件，事后查得到理由与时间。
+        conn = sqlite3.connect(str(self.db))
+        self.addCleanup(conn.close)
+        rows = conn.execute("SELECT detail FROM events WHERE operation='archive_project'").fetchall()
+        result_rows = [json.loads(detail)["result"] for (detail,) in rows if "result" in json.loads(detail)]
+        self.assertEqual(1, len(result_rows), result_rows)
+        self.assertEqual("已并入 skill-studio，冻结", result_rows[0]["reason"])
+
+    def test_create_ticket_on_archived_project_is_rejected_with_reason(self):
+        self.ok("archive_project", {"project_id": "alpha", "reason": "已并入 heartopia-graphics"})
+        before = self.ok("list_tickets")["items"]
+        error = self.error("PROJECT_ARCHIVED", "create_ticket", self.ticket_payload("alpha"))
+        self.assertIn("已并入 heartopia-graphics", error["message"])
+        self.assertEqual(before, self.ok("list_tickets")["items"])
+        # 带 root 也不能绕过去；拿另一个标签借这个 root 开单同样被拒。
+        self.error("PROJECT_ARCHIVED", "create_ticket", self.ticket_payload("alpha", self.alpha))
+        self.error("PROJECT_ARCHIVED", "create_ticket", self.ticket_payload("alpha-other", self.alpha))
+        self.assertEqual(["alpha"], [item["project_id"] for item in self.ok("list_projects")["items"]])
+
+    def test_claim_ticket_on_archived_project_is_rejected_with_reason(self):
+        self.ticket()
+        self.ok("archive_project", {"project_id": "alpha", "reason": "旧项目已归档"})
+        error = self.claim()
+        self.assertEqual("PROJECT_ARCHIVED", error["error"]["code"])
+        self.assertIn("旧项目已归档", error["error"]["message"])
+        # 工单停在原状态，没有产生任何尝试。
+        ticket = self.ok("get_ticket", {"project_id": "alpha", "ticket_id": self.tid()})
+        self.assertEqual("ready", ticket["state"])
+        self.assertEqual([], ticket["attempts"])
+
+    def test_unarchived_project_still_creates_and_claims(self):
+        self.ok("register_project", {"project_id": "beta", "name": "乙", "root": str(self.beta)})
+        self.ok("archive_project", {"project_id": "alpha", "reason": "先归档甲"})
+        beta_ticket = self.ticket("beta-1", "beta")
+        self.assertEqual("ready", beta_ticket["state"])
+        claimed = self.claim("beta-1", project="beta")
+        self.assertTrue(claimed["ok"], claimed)
+        self.assertEqual("dispatching", claimed["result"]["state"])
+        self.assertFalse(self.project_item("beta")["archived"])
+
+    def test_history_stays_readable_after_archiving(self):
+        ticket = self.ticket()
+        self.ok("archive_project", {"project_id": "alpha", "reason": "归档不删历史"})
+        fetched = self.ok("get_ticket", {"project_id": "alpha", "ticket_id": ticket["id"]})
+        self.assertEqual(ticket["id"], fetched["id"])
+        self.assertEqual("alpha", fetched["project_id"])
+        self.assertEqual([ticket["id"]], [item["id"] for item in self.ok("list_tickets")["items"]])
+
+    def test_archiving_twice_is_rejected_and_keeps_the_first_reason(self):
+        self.ok("archive_project", {"project_id": "alpha", "reason": "第一次理由"})
+        error = self.error("ALREADY_ARCHIVED", "archive_project",
+                           {"project_id": "alpha", "reason": "第二次理由"})
+        self.assertIn("第一次理由", error["message"])
+        item = self.project_item("alpha")
+        self.assertEqual("第一次理由", item["archive_reason"])
+
+    def test_archive_rejects_unknown_project_and_empty_reason_without_writing(self):
+        self.error("NOT_FOUND", "archive_project", {"project_id": "ghost", "reason": "不存在"})
+        for bad in ("", "   ", None):
+            self.error("INVALID_INPUT", "archive_project", {"project_id": "alpha", "reason": bad})
+        self.assertFalse(self.project_item("alpha")["archived"])
+        conn = sqlite3.connect(str(self.db))
+        self.addCleanup(conn.close)
+        count = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE operation='archive_project'").fetchone()[0]
+        # 只有被拒事件（rejected），没有任何成功归档行。
+        rows = conn.execute("SELECT detail FROM events WHERE operation='archive_project'").fetchall()
+        self.assertTrue(all("rejected" in json.loads(detail) for (detail,) in rows), rows)
+        self.assertGreaterEqual(count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

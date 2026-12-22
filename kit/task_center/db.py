@@ -47,7 +47,7 @@ CREATE TABLE attempts(
  criteria_version INTEGER NOT NULL DEFAULT 1,
  prd_path TEXT NOT NULL, prd_sha256 TEXT NOT NULL,
  state TEXT NOT NULL, session_id TEXT, coordinator_session_id TEXT, coordinator_workdir TEXT,
- created_at TEXT NOT NULL, batch_key TEXT);
+ created_at TEXT NOT NULL, batch_key TEXT, executor_device TEXT);
 CREATE UNIQUE INDEX active_session ON attempts(session_id)
  WHERE batch_key IS NULL AND session_id IS NOT NULL AND state IN ('blocked','running','submitted');
 CREATE TABLE submissions(
@@ -176,8 +176,14 @@ REQUIRED_TABLES = {"projects", "batches", "tickets", "attempts", "submissions", 
 # PRD references such as PRD-001#AC17. Existing rows keep NULL -- no reference is invented for
 # a ticket written before the field existed; get_ticket normalises NULL to [] on read.
 #
-# Only the 3 -> 4 -> 5 -> … -> 14 -> 15 -> 16 -> 17 upgrades have known paths; everything else is rejected loudly.
-SCHEMA_VERSION = 17
+# Version 18 adds attempts.executor_device (PRD-019 v0.1 R2, AW-229): the deviceId of the computer a
+# remote attempt runs on, recorded separately from the bare remote session id. Existing rows keep
+# NULL -- "no device was recorded then" -- never a guessed deviceId. `get_ticket.sessions` prefers
+# this column for the executor role so a remote session whose id is absent from the local host
+# database still gets `cindy://session/<id>?device=<deviceId>`.
+#
+# Only the 3 -> 4 -> 5 -> … -> 15 -> 16 -> 17 -> 18 upgrades have known paths; everything else is rejected loudly.
+SCHEMA_VERSION = 18
 
 # 冻结形状的起点：v3 的 tickets / attempts 列。后面每一级的冻结形状都从这两个集合长出来，
 # 而不是从 REQUIRED_COLUMNS 做减法——后者会把「以后新增的列」自动算进旧版本应该有的形状里，
@@ -208,7 +214,7 @@ REQUIRED_COLUMNS = {
     "tickets": V3_TICKET_COLUMNS | {"criteria_version", "batch_id", "owner_session_id",
                                     "requester_session_id", "prd_refs"},
     "attempts": V3_ATTEMPT_COLUMNS | {"coordinator_session_id", "coordinator_workdir", "criteria_version",
-                                   "batch_key"},
+                                   "batch_key", "executor_device"},
     "submissions": {"id", "attempt_id", "summary", "artifacts", "evidence", "risks", "created_at", "head_sha",
                     "base_sha", "conflict_preview"},
     "merges": MERGES_BEFORE_SOURCE | set(MERGE_BACKFILL_COLUMNS),
@@ -316,6 +322,12 @@ V15_REQUIRED_COLUMNS = {**V14_REQUIRED_COLUMNS, "tickets": V15_TICKET_COLUMNS,
 V16_REQUIRED_TABLES = V15_REQUIRED_TABLES
 V16_REQUIRED_COLUMNS = {**V15_REQUIRED_COLUMNS, "tickets": V15_TICKET_COLUMNS,
                         "merges": MERGES_WITH_BACKFILL}
+
+# v17 有 `tickets.prd_refs`，还没有 `attempts.executor_device`——18 要加的正是那一列。
+V17_REQUIRED_TABLES = V16_REQUIRED_TABLES
+V17_TICKET_COLUMNS = V15_TICKET_COLUMNS | {"prd_refs"}
+V17_REQUIRED_COLUMNS = {**V16_REQUIRED_COLUMNS, "tickets": V17_TICKET_COLUMNS,
+                        "attempts": V12_ATTEMPT_COLUMNS}
 
 
 def column_names(conn, table):
@@ -571,6 +583,16 @@ MIGRATIONS = {
         ],
         "already_applied": lambda conn: "prd_refs" in column_names(conn, "tickets"),
         "already_applied_message": "Database claims version 16 but already has tickets.prd_refs; inspect it, do not migrate",
+    },
+    17: {
+        "tables": V17_REQUIRED_TABLES,
+        "columns": V17_REQUIRED_COLUMNS,
+        "statements": [
+            # 存量尝试留 NULL=「那时没有记过设备」；不拿任何本地值或猜测值回填。
+            "ALTER TABLE attempts ADD COLUMN executor_device TEXT",
+        ],
+        "already_applied": lambda conn: "executor_device" in column_names(conn, "attempts"),
+        "already_applied_message": "Database claims version 17 but already has attempts.executor_device; inspect it, do not migrate",
     },
 }
 

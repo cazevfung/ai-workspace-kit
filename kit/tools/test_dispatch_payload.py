@@ -39,6 +39,52 @@ import dispatch_payload
 
 from task_center.db import SCHEMA_VERSION
 
+GOOD_PACK = """# 测试上下文包
+
+## 1. 当前任务与用户要求
+
+用户原话：不要搞怪，按 v1/v2 改过的地方重做。目标：一次改对。
+
+## 2. 历史时间线与已否方向
+
+- 2026-12-20 v1：风格花哨，用户反馈「不要搞怪」→ 已否。
+
+## 3. 正例参考
+
+- 旧稿 v0：结构清晰，可取整体骨架。
+
+## 4. 反例与禁止重复的坑
+
+- 反例：只复制用户原话就派单，新会话不知道 v1/v2 被否原因。
+
+## 5. 权威事实与素材索引
+
+- PRD-001 v0.24 §21（2026-12-21）为准。
+
+## 6. 参考会话索引
+
+| 会话 / 文件 | 看什么（值得借鉴） | 别学什么（已否做法） |
+| --- | --- | --- |
+| 旧会话 s-1 | 看什么：用户反馈原话 | 别学什么：把四件事塞进一个会话 |
+
+## 7. 边界与不做
+
+- 不做：不改 task_center schema 与状态机。
+
+## 8. 开工前复述要求
+
+- 复述会避开的旧坑与要借鉴的正例，再动笔。
+"""
+
+ORCH_TABLE = """# 任务编排表（测试）
+
+| 任务编号 | 结果包与目标 | 输入 / 上下文包或无历史声明 | 产物落点与写域 / 冲突范围 | 依赖 | 并行组 | 执行设备与会话 | 回执收件人 | 验收标准 | 停止 / 失败条件 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| T1 | 制作 A 镜头字幕 | context-pack.md | `out/A/` | 无 | P1 | 本机 + 新建执行会话 | coord-1 | 逐句核对字幕与时间轴 | 素材缺失即停并报回 | 待派发 |
+| T2 | 制作 B 镜头字幕 | context-pack.md | `out/B/` | 无 | P1 | 本机 + 新建执行会话 | coord-1 | 逐句核对字幕与时间轴 | 素材缺失即停并报回 | 待派发 |
+| J1 | 合并 A/B 字幕并出终版清单 | 汇合 T1、T2 产物 | `out/final/` | T1、T2 | 串行 | 本机 + 新建执行会话 | coord-1 | 两轨时间轴一致且清单齐全 | 任一路未验收不开始 | 待派发 |
+"""
+
 PROJECT = "ai-workspace"
 TICKET = "AW-111"
 OWNER = "7dd5ec21-cd63-417f-90f5-74a41f1dc895"
@@ -181,6 +227,8 @@ class Fixture(unittest.TestCase):
         prd_file.write_text(PRD_CONTENT, encoding="utf-8")
         self.context_path = self.root / "context.md"
         self.write_context(GOOD_CONTEXT)
+        self.pack_path = self.root / "context-pack.md"
+        self.pack_path.write_text(GOOD_PACK, encoding="utf-8")
         self.brief_path = self.root / "brief.md"
         self.brief_path.write_text(BRIEF_CONTENT, encoding="utf-8")
         self.conn = create_db(self.db_path)
@@ -264,10 +312,12 @@ class Fixture(unittest.TestCase):
 
     # ---- 跑工具
 
-    def run_tool(self, *extra, context=True):
+    def run_tool(self, *extra, context=True, context_pack=True):
         argv = ["--ticket", TICKET, "--db", str(self.db_path)]
         if context:
             argv += ["--context", str(self.context_path)]
+        if context_pack:
+            argv += ["--context-pack", str(self.pack_path)]
         argv += list(extra)
         out, err = io.StringIO(), io.StringIO()
         self.conn.commit()  # 让同进程里的只读连接看见刚造的行
@@ -760,6 +810,378 @@ class NonGit(Fixture):
         self.assertIn("--session-id <自取>", out)
         self.assertNotIn("git worktree add", out)
         self.assertNotIn(f".worktrees/{TICKET}", out.split("开工方式：", 1)[1].split("\n", 1)[0])
+
+
+class ContextPackGate(Fixture):
+    """上下文包闸门：缺包 / 结构不合格 / 跨机不可读都非零且 stdout 零字节；合规包与无历史声明放行并注入。"""
+
+    def setup_ticket(self):
+        self.add_project()
+        self.make_git_root()
+        self.add_ticket()
+        self.add_attempt()
+
+    def write_pack(self, text):
+        self.pack_path.write_text(text, encoding="utf-8")
+
+    def test_missing_pack_and_no_history_is_refused_with_zero_stdout(self):
+        self.setup_ticket()
+        code, out, err = self.run_tool(context_pack=False)
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("缺上下文包", err)
+        self.assertIn("无历史", err)
+
+    def test_missing_pack_file_is_refused_with_zero_stdout(self):
+        self.setup_ticket()
+        missing = self.root / "missing-pack.md"
+        code, out, err = self.run_tool("--context-pack", str(missing), context_pack=False)
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("context-pack", err)
+        self.assertIn("不存在", err)
+
+    def test_pack_missing_section_is_refused_and_named(self):
+        self.setup_ticket()
+        self.write_pack(GOOD_PACK.replace("## 4. 反例与禁止重复的坑", "## 4. 其他说明"))
+        code, out, err = self.run_tool()
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("缺节", err)
+        self.assertIn("反例与禁止重复的坑", err)
+
+    def test_pack_empty_section_is_refused(self):
+        self.setup_ticket()
+        broken = GOOD_PACK.replace(
+            "- 2026-12-20 v1：风格花哨，用户反馈「不要搞怪」→ 已否。", ""
+        )
+        self.write_pack(broken)
+        code, out, err = self.run_tool()
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("正文为空", err)
+        self.assertIn("历史时间线", err)
+
+    def test_pack_bare_placeholder_is_refused(self):
+        self.setup_ticket()
+        self.write_pack(GOOD_PACK.replace(
+            "- 反例：只复制用户原话就派单，新会话不知道 v1/v2 被否原因。",
+            "- 反例：<填写曾做错的什么>",
+        ))
+        code, out, err = self.run_tool()
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("裸占位", err)
+
+    def test_template_table_data_rows_without_repeated_header_words_are_accepted(self):
+        """按模板正常填表：表头已有「看什么 / 别学什么」，数据行不必重复表头字面词。"""
+        self.setup_ticket()
+        self.write_pack(GOOD_PACK.replace(
+            "| 旧会话 s-1 | 看什么：用户反馈原话 | 别学什么：把四件事塞进一个会话 |",
+            "| 旧会话 s-1 | 用户反馈原话 | 把四件事塞进一个会话 |",
+        ))
+        code, out, err = self.run_tool()
+        self.assertEqual(0, code, err)
+        self.assertIn("context_pack_mode：完整上下文包", out)
+        self.assertIn("复述", out)
+
+    def test_pack_reference_session_table_without_data_rows_is_refused(self):
+        self.setup_ticket()
+        self.write_pack(GOOD_PACK.replace(
+            "| 会话 / 文件 | 看什么（值得借鉴） | 别学什么（已否做法） |\n"
+            "| --- | --- | --- |\n"
+            "| 旧会话 s-1 | 看什么：用户反馈原话 | 别学什么：把四件事塞进一个会话 |",
+            "| 会话 / 文件 | 看什么（值得借鉴） | 别学什么（已否做法） |\n"
+            "| --- | --- | --- |",
+        ))
+        code, out, err = self.run_tool()
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("参考会话索引", err)
+        self.assertIn("表头", err)
+
+    def test_pack_reference_session_non_table_without_watch_and_avoid_is_refused(self):
+        self.setup_ticket()
+        self.write_pack(GOOD_PACK.replace(
+            "| 会话 / 文件 | 看什么（值得借鉴） | 别学什么（已否做法） |\n"
+            "| --- | --- | --- |\n"
+            "| 旧会话 s-1 | 看什么：用户反馈原话 | 别学什么：把四件事塞进一个会话 |",
+            "- 旧会话 s-1：只用好看的排版。",
+        ))
+        code, out, err = self.run_tool()
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("参考会话索引", err)
+        self.assertIn("看什么", err)
+        self.assertIn("别学什么", err)
+
+    def test_pack_reference_session_plain_none_is_allowed(self):
+        self.setup_ticket()
+        self.write_pack(GOOD_PACK.replace(
+            "| 会话 / 文件 | 看什么（值得借鉴） | 别学什么（已否做法） |\n"
+            "| --- | --- | --- |\n"
+            "| 旧会话 s-1 | 看什么：用户反馈原话 | 别学什么：把四件事塞进一个会话 |",
+            "无",
+        ))
+        code, out, err = self.run_tool()
+        self.assertEqual(0, code, err)
+
+    def test_pack_negative_section_plain_none_is_refused(self):
+        """第 4 节「反例与禁止重复的坑」只写「无」不能算写出来了：非零、零输出、点名。"""
+        self.setup_ticket()
+        self.write_pack(GOOD_PACK.replace(
+            "- 反例：只复制用户原话就派单，新会话不知道 v1/v2 被否原因。", "无"
+        ))
+        code, out, err = self.run_tool()
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("反例与禁止重复的坑", err)
+        self.assertIn("空话", err)
+
+    def test_pack_other_required_sections_plain_none_are_refused(self):
+        self.setup_ticket()
+        self.write_pack(GOOD_PACK.replace(
+            "- 旧稿 v0：结构清晰，可取整体骨架。", "没有"
+        ))
+        code, out, err = self.run_tool()
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("正例参考", err)
+        self.assertIn("空话", err)
+
+    def test_valid_pack_is_injected_with_pointer_and_restate_requirement(self):
+        self.setup_ticket()
+        code, out, err = self.run_tool()
+        self.assertEqual(0, code, err)
+        self.assertIn("--- 上下文包（自动注入，不是协调会话手写） ---", out)
+        self.assertIn(f"context_pack_path：{self.pack_path}", out)
+        self.assertIn("context_pack_mode：完整上下文包", out)
+        self.assertIn("复述", out)
+        self.assertIn("旧坑", out)
+        self.assertIn("start_ticket.py", out)
+        self.assertIn("--context-pack", out)
+        code, out_json, err = self.run_tool("--json")
+        self.assertEqual(0, code, err)
+        payload = json.loads(out_json)
+        self.assertEqual("full", payload["context_pack"]["mode"])
+        self.assertEqual(str(self.pack_path), payload["context_pack"]["path"])
+        self.assertIn("context_pack_path", "\n".join(payload["auto_generated"]))
+
+    def test_no_history_declaration_allows_dispatch_and_injects(self):
+        self.setup_ticket()
+        code, out, err = self.run_tool(
+            "--no-history", "--no-history-reason",
+            "本单是全新实验，没有任何旧稿、旧会话或既往尝试",
+            context_pack=False,
+        )
+        self.assertEqual(0, code, err)
+        self.assertIn("本单全新、无历史", out)
+        self.assertIn("本单是全新实验", out)
+        self.assertIn("复述", out)
+        self.assertNotIn("context_pack_path：", out)
+
+    def test_no_history_without_reason_is_refused(self):
+        self.setup_ticket()
+        code, out, err = self.run_tool("--no-history", context_pack=False)
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("no-history-reason", err)
+
+    def test_pack_and_no_history_together_are_refused(self):
+        self.setup_ticket()
+        code, out, err = self.run_tool(
+            "--no-history", "--no-history-reason", "误传两者"
+        )
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("二选一", err)
+
+    def test_cross_machine_local_path_only_is_refused(self):
+        self.setup_ticket()
+        code, out, err = self.run_tool("--cross-machine")
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("跨机派单", err)
+        self.assertIn("可读", err)
+
+    def test_cross_machine_with_url_is_allowed_and_injected(self):
+        self.setup_ticket()
+        url = "http://192.168.1.20:8765/context-pack.md"
+        code, out, err = self.run_tool(
+            "--cross-machine", "--context-pack-url", url
+        )
+        self.assertEqual(0, code, err)
+        self.assertIn(f"context_pack_url：{url}", out)
+        self.assertIn("跨机说明", out)
+        self.assertIn("复述", out)
+
+    def test_cross_machine_with_summary_is_allowed_and_injected(self):
+        self.setup_ticket()
+        summary = "历史：v1/v2 已否（用户说不要搞怪）；正例：旧稿 v0 骨架；反例：只复制原话就派单"
+        code, out, err = self.run_tool(
+            "--cross-machine", "--context-pack-summary", summary
+        )
+        self.assertEqual(0, code, err)
+        self.assertIn(summary, out)
+        self.assertIn("复述", out)
+
+    def test_mini_pack_requires_only_five_sections(self):
+        self.setup_ticket()
+        mini = """# 迷你上下文包
+
+## 1. 当前任务与用户要求
+
+目标：小改一处。
+
+## 2. 历史时间线与已否方向
+
+- v1 已否：颜色太亮。
+
+## 4. 反例与禁止重复的坑
+
+- 反例：把亮色又贴回来。
+
+## 7. 边界与不做
+
+- 不改 schema。
+
+## 8. 开工前复述要求
+
+- 复述旧坑再动笔。
+"""
+        self.write_pack(mini)
+        code, out, err = self.run_tool("--mini-pack")
+        self.assertEqual(0, code, err)
+        self.assertIn("迷你上下文包", out)
+        code, out, err = self.run_tool()
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("缺节", err)
+        self.assertIn("正例参考", err)
+
+
+class OrchestrationGate(Fixture):
+    """编排表校验与派单注入：合规表注入本任务字段，重叠/同组依赖/缺 --task 等非零且 stdout 零字节。"""
+
+    def setup_ticket(self):
+        self.add_project()
+        self.make_git_root()
+        self.add_ticket()
+        self.add_attempt()
+
+    def write_orchestration(self, text=ORCH_TABLE):
+        path = self.root / "orchestration.md"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_valid_table_injects_task_fields_and_group(self):
+        self.setup_ticket()
+        path = self.write_orchestration()
+        code, out, err = self.run_tool("--orchestration", str(path), "--task", "T1")
+        self.assertEqual(0, code, err)
+        self.assertIn("--- 任务编排表（自动注入，不是协调会话手写） ---", out)
+        self.assertIn(f"orchestration_path：{path}", out)
+        self.assertIn("orchestration_task：T1", out)
+        self.assertIn("orchestration_package：制作 A 镜头字幕", out)
+        self.assertIn("orchestration_group：P1", out)
+        self.assertIn("orchestration_scope：`out/A/`", out)
+        self.assertIn("orchestration_dependencies：无", out)
+        self.assertIn("orchestration_receipt：coord-1", out)
+        self.assertIn("orchestration_acceptance：逐句核对字幕与时间轴", out)
+        self.assertIn("orchestration_stop：素材缺失即停并报回", out)
+        self.assertIn("不越界写并行组内其他任务的冲突范围", out)
+        self.assertNotIn("orchestration_task：T2", out)
+        code, out_json, err = self.run_tool("--orchestration", str(path), "--task", "T1", "--json")
+        self.assertEqual(0, code, err)
+        payload = json.loads(out_json)
+        self.assertEqual("table", payload["orchestration"]["mode"])
+        self.assertEqual("T1", payload["orchestration"]["task"]["task_id"])
+        self.assertIn("orchestration_path", "\n".join(payload["auto_generated"]))
+
+    def test_missing_task_id_is_refused_with_zero_stdout(self):
+        self.setup_ticket()
+        path = self.write_orchestration()
+        code, out, err = self.run_tool("--orchestration", str(path))
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("--task", err)
+
+    def test_unknown_task_id_is_refused_with_zero_stdout(self):
+        self.setup_ticket()
+        path = self.write_orchestration()
+        code, out, err = self.run_tool("--orchestration", str(path), "--task", "T9")
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("T9", err)
+        self.assertIn("T1", err)
+
+    def test_parallel_scope_overlap_is_refused_with_zero_stdout(self):
+        self.setup_ticket()
+        bad = ORCH_TABLE.replace("| 制作 B 镜头字幕 | context-pack.md | `out/B/` |",
+                                 "| 制作 B 镜头字幕 | context-pack.md | `out/A/sub.srt` |")
+        path = self.write_orchestration(bad)
+        code, out, err = self.run_tool("--orchestration", str(path), "--task", "T1")
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("写域/产物重叠", err)
+        self.assertIn("并行组 P1", err)
+        self.assertIn("T1", err)
+        self.assertIn("T2", err)
+
+    def test_parallel_group_dependency_is_refused_with_zero_stdout(self):
+        self.setup_ticket()
+        bad = ORCH_TABLE.replace("| `out/B/` | 无 | P1 |", "| `out/B/` | T1 | P1 |")
+        path = self.write_orchestration(bad)
+        code, out, err = self.run_tool("--orchestration", str(path), "--task", "T2")
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("并行组 P1 内存在依赖关系", err)
+        self.assertIn("T1", err)
+        self.assertIn("T2", err)
+
+    def test_missing_field_and_placeholder_are_refused_with_zero_stdout(self):
+        self.setup_ticket()
+        bad = ORCH_TABLE.replace("| 逐句核对字幕与时间轴 | 素材缺失即停并报回 | 待派发 |",
+                                 "|  | 素材缺失即停并报回 | 待派发 |", 1)
+        path = self.write_orchestration(bad)
+        code, out, err = self.run_tool("--orchestration", str(path), "--task", "T1")
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("验收标准", err)
+        bad2 = ORCH_TABLE.replace("逐句核对字幕与时间轴", "<待填验收>", 1)
+        self.write_orchestration(bad2)
+        code, out, err = self.run_tool("--orchestration", str(path), "--task", "T1")
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("裸占位", err)
+
+    def test_single_task_declaration_is_allowed_and_injected(self):
+        self.setup_ticket()
+        declaration = "单任务串行声明：本单只有一条任务（年会开场片渲染），无并行依赖，无并行组；该任务串行执行。"
+        code, out, err = self.run_tool("--single-task-declaration", declaration)
+        self.assertEqual(0, code, err)
+        self.assertIn("orchestration_mode：单任务串行声明", out)
+        self.assertIn(declaration, out)
+        self.assertIn("按单任务串行执行", out)
+        code, out_json, err = self.run_tool("--single-task-declaration", declaration, "--json")
+        self.assertEqual(0, code, err)
+        self.assertEqual("single", json.loads(out_json)["orchestration"]["mode"])
+
+    def test_invalid_single_task_declaration_is_refused(self):
+        self.setup_ticket()
+        code, out, err = self.run_tool("--single-task-declaration", "只有一条")
+        self.assertEqual(2, code, err)
+        self.assertEqual("", out)
+        self.assertIn("单任务", err)
+
+    def test_no_orchestration_arguments_keep_old_path(self):
+        self.setup_ticket()
+        code, out, err = self.run_tool()
+        self.assertEqual(0, code, err)
+        self.assertNotIn("--- 任务编排表（自动注入，不是协调会话手写） ---", out)
+        code, out_json, err = self.run_tool("--json")
+        self.assertEqual(0, code, err)
+        self.assertIsNone(json.loads(out_json)["orchestration"])
 
 
 if __name__ == "__main__":

@@ -10,6 +10,21 @@
 - 派单与验收 skill：`{{WORKSPACE}}/.agents/skills/ticket-dispatch/SKILL.md`
 - 简报模板与用法：`{{WORKSPACE}}/docs/brief-template.md`、`{{WORKSPACE}}/docs/briefs.md`
 
+## 开工先查知识库
+
+- 全局入口 skill：`kb-context`（先读入口页，再按多维标签取卡）。
+- 本域入口页：`<知识库根>/技能/<类>.md`（按域选类，如 `技能/平面.md`、`技能/文案脚本.md`、`技能/视频.md`、`技能/数据分析.md`）；总索引 `<知识库根>/知识索引.md`。
+- 取卡命令（在知识库根执行）：`python 工具/find.py --标签 动作=<动作>`（先看入口页的落点与标签再组合）；Windows 控制台中文乱码时先设 `PYTHONIOENCODING=utf-8`。
+
+## 常用 skill
+
+- 本项目按需列真实存在的 skill 名（从 `%USERPROFILE%/.agents/skills/` 或项目 `.agents/skills/` 核对后写），只列最相关的一行清单，完整清单见已装 skill 目录。
+
+## 历史来源
+
+- 旧 project_id 列表（若本项目合并或冻结过旧项目）；查旧工单用 `python -m task_center --db {{WORKSPACE}}/.data/task-center.sqlite3 list_tickets --input -`（按 project_id 过滤，不写死会变的数字）。
+- 权威新旧映射与文档落点：`{{WORKSPACE}}/tasks/项目文档索引.md`。
+
 ## 简报与开单
 
 - 非平凡目标先写方案简报：`{{WORKSPACE}}/.data/untracked/briefs/<slug>/brief.md`（跨项目用绝对路径，避免落到业务项目根），并跑 `python {{WORKSPACE}}/tools/brief_gate.py <brief.md>` 退出 0 后才开单。
