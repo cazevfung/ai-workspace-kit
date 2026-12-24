@@ -25,6 +25,7 @@ description: 本工作区任何会话开工时、以及做到任何一个需要�
 
 `installed-skills.md` 是本机全部已装 skill 的处置表：要么接到某个节点，要么写明「明确不接」并指出它属于哪个项目面。
 新增一个 skill 后必须在那张表加一行并重跑校验，否则脚本会以「已装未处置」失败。
+**改这张表的登记行属于 `{{WORKSPACE}}` 仓库改动，必须走 ai-workspace 工单与 `work_gate`**：在 `.worktrees/<工单号>` 的工单分支里用 `python tools/register_installed_skill.py` 校验/追加或 `--update` 更新（支持 `--dry-run` 与原子写），不要在主检出直接改或留未提交登记行。用户任务或其他会话需要登记新装 skill 时，把 skill 名与归属说明交给技能巡检 / 机制巡检开单代办；helper 不自动提交、不自动开单、不替代 `work_gate`，不改 `~/.agents/skills` 安装位。
 
 `gaps.md` 是没有 skill 可归口的 8 个节点：兜底动作 + 这轮不新建 skill 的理由。**不要为了表好看编一个 skill 名顶上。**
 

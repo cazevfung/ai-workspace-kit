@@ -291,6 +291,7 @@ git -C {{WORKSPACE}}/.worktrees/ticket-core config core.hooksPath {{WORKSPACE}}/
 
 - 主持智能（含视频、PSD、图形等所有主持）不用工单、直接 `send_to_session` 派发新任务或返工（含改版 / 重做 / 续做 / 换方向 / 跨机返工）前，先写派发包，四块缺一不可：四节现场段（Why / How / What / 最容易做歪的地方，Why 不得纯指针）、上下文包（八块 / 迷你包或显式「本单全新、无历史」声明）、任务编排表或单任务串行声明、跨机可读地址或关键摘要（跨机必须给，只给本机 `.data` 路径不算交付，远端先复述）。口径依据 `PRD/PRD-001-Cindy会话工作体系.md` §23 与 AC38。
 - 落点 `.data/untracked/dispatch-packs/<slug>/`（推荐 `context.md`、`context-pack.md`、`orchestration.md`、`dispatch.md`），不依赖工单或方案简报。入口命令 `python {{WORKSPACE}}/tools/host_dispatch_payload.py --slug <slug> --context <现场段文件> ...`；校验合格才落盘 `dispatch.md` 并把同一条可直接发给 `send_to_session` 的完整消息打印到 stdout；任一条件不满足时非零退出、stdout 零字节、stderr 点名原因。工具复用 `context_pack` / `orchestration` / 派单现场段校验口径，不写中心库、不建工单、不自动发送；既有 `dispatch_payload.py` / `start_ticket.py` 对外行为不退化。
+- **续做 / 换方向 / 新阶段 / 继续既有远端会话同样要新建派发包**（旧包不能复用替代）；事后只读审计 `python {{WORKSPACE}}/tools/host_dispatch_audit.py [--json]`（退出码 0 无违规 / 1 有违规 / 2 读不出，只读不自动发消息或补包），口径见 `docs/无人值守派单.md` §13。
 
 ## 交付核验与等待超时兜底
 

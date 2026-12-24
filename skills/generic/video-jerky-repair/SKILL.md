@@ -340,9 +340,26 @@ python scripts/verify_gates.py --src in.mp4 --out out.mp4 --fps 60 \
 | `static_edge` | 字幕/UI 等高对比静态区域与全局锐度、边缘锯齿/过锐 | 锐度 < 源片 × `--min-sharpness`（默认 0.9）或过度锐化/锯齿 |
 | `contract` | 视频流时长对视频流时长、音频对音频时长、音频包 MD5、目标帧率、码率与体积 | 任一不通过；缺 numpy/Pillow/ffmpeg/ffprobe/RIFE 直接非零退出、写明缺什么，不静默跳过 |
 
+四道闸门之外，交付验收还必须核查渲染机位与执行证据（见下一节「机位硬约束」），闸门全过但机位不明或在本机偷跑的成品一律不验收。
+
+## 机位硬约束：整片补帧必须 A-AAA 执行，本机禁跑
+
+**硬规则（不许商量）：整片补帧、长视频重编码、批量 RIFE 一律在 A-AAA（`A-AAA-202611-11`，每次以 `list_machines` 实时返回的 `deviceId` 为准）执行；本机禁止跑整片补帧。** 本机只做诊断、脚本/策略维护、短小样（几秒到十几秒的切片）验证、切点对照图与验收。
+
+**判断分支**：
+
+- 要交付的成片、整条视频、十几分钟以上或 1440p 以上的长片重编码 → 必须走 A-AAA（按 `aaa-visual-dispatch` 与本文件「分发给 A-AAA」派单，带上当前 `package_hash` 的分发包），本机不跑。
+- 只做 `diagnose.py` 诊断、参数试验、几秒钟小样或已有测试切片 → 可以在本机跑，但不得把本机小样结果当整片成片交付。
+- A-AAA 离线或不可派 → 停下告知用户并回报，不 `wake_machine`，不在本机偷偷跑整片补帧，不宣称已交付。
+- 分发包 `package_hash` 与真源不一致或是旧包 → 先重打包并同步，不拿旧包上线，也不以本机代替。
+
+**验收必须核查渲染机位/执行证据**：交付时必须能看到 A-AAA 侧的运行日志、状态 JSON（`state` 里记录的输入/输出路径与运行目录）、远端会话与设备标识，以及实际使用的分发包 `package_hash` 与本机管理面一致；只有本机产物、没有 A-AAA 执行痕迹的，按未在 A-AAA 执行处理，不验收。
+
+**反例（都算违规）**：只写一句「A-AAA 是实际执行机」而没有本机禁令与验收核查；赶时间在本机跑整片补帧再把产物交上去；拿本机跑的小样冒充整片成片；沿用旧 `package_hash` 的包在 A-AAA 上跑；验收只看 `verify_gates.py` 全绿，不核对渲染机位、执行日志与 `package_hash`。
+
 ## 分发给 A-AAA：固定分发包与 `package_hash` 核对
 
-A-AAA（A-AAA-202611-11）是实际执行机，新方法必须随分发包送到那台电脑并按 hash 核对版本：
+A-AAA（A-AAA-202611-11）是整片补帧的唯一执行机，新方法必须随分发包送到那台电脑并按 hash 核对版本：
 
 - **真源与打包**：分发包一律由 `python tools/build_skill_package.py` 从 `D:/heartopia-video/skills/video-jerky-repair/` 生成，产物是 `reports/metrics/video-jerky-repair-skill.zip` 与 `reports/metrics/skill-package-manifest.json`（内含 `files` 逐文件 sha256 与 `package_hash`；`package_hash = sha256(按相对路径排序的 "path\\0sha256\\n" 拼接)`）。包内不含 `__pycache__` 与 `*.pyc`。
 - **固定落点**：A-AAA 解包目录固定为 `%USERPROFILE%/CindyRender/skills/video-jerky-repair/`；不要再散装或临时拼旧 `skill.zip`。

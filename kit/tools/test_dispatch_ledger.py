@@ -786,6 +786,153 @@ class ScanPacksTest(unittest.TestCase):
         self.assertEqual("HASH_MISMATCH",
                          hash_result["findings"][0]["verification"]["reason_code"])
 
+    def test_text_expected_local_dir_ok_pending_timeout_mismatch_and_self_chosen(self):
+        uploads = self.root / "text-uploads"
+        uploads.mkdir()
+        file_a = uploads / "A.zip"
+        file_b = uploads / "B.zip"
+        file_a.write_bytes(b"aaa")
+        raw_expected = (
+            f"`{uploads}/`（母机收件目录，预期 `A.zip` 与 `B.zip`；"
+            "预览 http://172.26.148.100:8799/）"
+        )
+        method = "逐一核对目录下 zip 存在；按回执核字节数与 SHA-256，并解包核对"
+        base = ledger(
+            "text-dir", str(uploads), raw_target=raw_expected, kind="local",
+            dispatched_at_ms=self.now_ms - 60_000, timeout_seconds=900)
+        base["delivery"]["verification_method"] = method
+        base["delivery"]["failure_handling"] = "缺文件时回报并重传"
+        path = make_pack(self.packs, "text-dir", base)
+        before = path.read_bytes()
+
+        # 未齐全且未超时：pending / missing，无 finding、不报 NOT_A_FILE。
+        result = dispatch_ledger.scan_packs(
+            self.packs, now_ms=self.now_ms, include_alert=False)
+        self.assertEqual(0, result["exit_code"])
+        self.assertEqual([], result["findings"])
+        detail = result["records"][0]
+        self.assertEqual("local_dir", detail["verification_kind"])
+        self.assertEqual("pending", detail["state"])
+        self.assertEqual("missing", detail["category"])
+        self.assertEqual("NOT_FOUND", detail["reason_code"])
+        self.assertEqual(str(uploads), detail["target"])
+        self.assertEqual(before, path.read_bytes(), "不得修改历史台账文件")
+        self.assertNotIn("NOT_A_FILE", json.dumps(result, ensure_ascii=False))
+
+        # 超时缺件：missing / overdue_no_receipt，message 点名缺哪个文件，不是 NOT_A_FILE。
+        base_overdue = json.loads(json.dumps(base))
+        base_overdue["dispatched_at_ms"] = self.now_ms - 3600_000
+        make_pack(self.packs, "text-dir", base_overdue)
+        overdue = dispatch_ledger.scan_packs(
+            self.packs, now_ms=self.now_ms, include_alert=False)
+        self.assertEqual(1, overdue["exit_code"])
+        self.assertEqual(1, len(overdue["findings"]))
+        finding = overdue["findings"][0]
+        self.assertEqual("overdue_no_receipt", finding["kind"])
+        self.assertEqual("missing", finding["category"])
+        self.assertEqual("NOT_FOUND", finding["verification"]["reason_code"])
+        self.assertIn("B.zip", finding["message"])
+        self.assertNotIn("NOT_A_FILE", json.dumps(overdue, ensure_ascii=False))
+
+        # 齐全即 OK；大小或哈希不符如实 mismatch（目录存在不能掩盖）。
+        file_b.write_bytes(b"bbb")
+        make_pack(self.packs, "text-dir", base)
+        ok = dispatch_ledger.scan_packs(
+            self.packs, now_ms=self.now_ms, include_alert=False)
+        self.assertEqual(0, ok["exit_code"])
+        self.assertEqual("delivered", ok["records"][0]["state"])
+        self.assertEqual("OK", ok["records"][0]["reason_code"])
+        self.assertEqual(["A.zip", "B.zip"], [
+            Path(p).name for p in dispatch_ledger.validate_record(
+                json.loads(path.read_text(encoding="utf-8")), path
+            )["delivery"]["expect_files"]
+        ])
+        bad_size = json.loads(json.dumps(base))
+        bad_size["delivery"]["expect_size"] = 2
+        make_pack(self.packs, "text-dir", bad_size)
+        size_result = dispatch_ledger.scan_packs(
+            self.packs, now_ms=self.now_ms, include_alert=False)
+        self.assertEqual("SIZE_MISMATCH",
+                         size_result["findings"][0]["verification"]["reason_code"])
+        self.assertEqual("mismatch", size_result["findings"][0]["category"])
+        bad_hash = json.loads(json.dumps(base))
+        bad_hash["delivery"]["expect_sha256"] = "0" * 64
+        make_pack(self.packs, "text-dir", bad_hash)
+        hash_result = dispatch_ledger.scan_packs(
+            self.packs, now_ms=self.now_ms, include_alert=False)
+        self.assertEqual("HASH_MISMATCH",
+                         hash_result["findings"][0]["verification"]["reason_code"])
+
+        # 自定文件名包：无回执不 NOT_A_FILE、未超时 pending、超时 missing。
+        raw_custom = (
+            f"`{uploads}/`（母机收件目录；新验证 zip 文件名自定并回执；"
+            "预览 http://172.26.148.100:8799/）"
+        )
+        custom = ledger(
+            "text-custom", str(uploads), raw_target=raw_custom, kind="local",
+            dispatched_at_ms=self.now_ms - 60_000, timeout_seconds=900)
+        custom["delivery"]["verification_method"] = "核对落点文件存在、字节数与 SHA-256"
+        make_pack(self.packs, "text-custom", custom)
+        custom_pending = dispatch_ledger.scan_packs(
+            self.packs, now_ms=self.now_ms, include_alert=False)
+        only = {row["slug"]: row for row in custom_pending["records"]}["text-custom"]
+        self.assertEqual("local_dir", only["verification_kind"])
+        self.assertEqual("pending", only["state"])
+        self.assertEqual("missing", only["category"])
+        self.assertNotEqual("NOT_A_FILE", only["reason_code"])
+        self.assertEqual([], [f for f in custom_pending["findings"]
+                              if f["slug"] == "text-custom"])
+        custom_overdue = json.loads(json.dumps(custom))
+        custom_overdue["dispatched_at_ms"] = self.now_ms - 3600_000
+        make_pack(self.packs, "text-custom", custom_overdue)
+        custom_result = dispatch_ledger.scan_packs(
+            self.packs, now_ms=self.now_ms, include_alert=False)
+        custom_finding = [f for f in custom_result["findings"]
+                          if f["slug"] == "text-custom"][0]
+        self.assertEqual("overdue_no_receipt", custom_finding["kind"])
+        self.assertEqual("missing", custom_finding["category"])
+        self.assertNotEqual("NOT_A_FILE",
+                            custom_finding["verification"]["reason_code"])
+        # 目录存在绝不算通过。
+        self.assertFalse(custom_finding["verification"]["ok"])
+
+        # 按 receipt.json 登记的文件名核验：登记了存在的 A.zip 则通过。
+        dispatch_ledger.write_receipt_sidecar(self.packs / "text-custom", {
+            "receipt_at": dispatch_ledger.iso_from_ms(self.now_ms - 5_000),
+            "note": "已上传 A.zip 到 uploads，字节数与 SHA-256 待母机复核",
+            "recorded_at": dispatch_ledger.iso_from_ms(self.now_ms - 5_000),
+        })
+        receipt_result = dispatch_ledger.scan_packs(
+            self.packs, now_ms=self.now_ms, include_alert=False)
+        receipt_detail = {row["slug"]: row for row in receipt_result["records"]}["text-custom"]
+        self.assertEqual("delivered", receipt_detail["state"])
+        self.assertEqual("OK", receipt_detail["reason_code"])
+        self.assertEqual("local_dir", receipt_detail["verification_kind"])
+
+    def test_real_packs_dir_has_no_not_a_file_findings(self):
+        packs = dispatch_ledger.default_packs_dir()
+        if not packs.is_dir():
+            self.skipTest(f"真实派发包目录不存在：{packs}")
+        result = dispatch_ledger.scan_packs(
+            packs, now_ms=self.now_ms, include_alert=False)
+        self.assertEqual([], result["errors"])
+        not_a_file = [
+            finding["slug"] for finding in result["findings"]
+            if finding["verification"].get("reason_code") == "NOT_A_FILE"
+            or "NOT_A_FILE" in json.dumps(finding, ensure_ascii=False)
+        ]
+        self.assertEqual([], not_a_file)
+        by_slug = {row["slug"]: row for row in result["records"]}
+        if "night-lf03-validation-r5" in by_slug:
+            row = by_slug["night-lf03-validation-r5"]
+            self.assertEqual("local_dir", row["verification_kind"])
+            self.assertTrue(Path(row["target"]).is_dir())
+            self.assertNotIn("（", row["target"])
+            self.assertNotIn("NOT_A_FILE", row["reason_code"] or "")
+        for slug in ("night-post-0547", "night-post-0603", "night-post-0618"):
+            if slug in by_slug:
+                self.assertNotEqual("NOT_A_FILE", by_slug[slug]["reason_code"] or "")
+
     def test_next_day_deadline_parsing_and_fallback(self):
         # 2026-12-22 22:26:29.753 Asia/Shanghai 派发，到次日 07:00。
         dispatched_ms = 1797949589753
@@ -832,6 +979,68 @@ class ScanPacksTest(unittest.TestCase):
         got, src = dispatch_ledger.record_timeout_seconds(no_deadline)
         self.assertEqual(45 * 60.0, got)
         self.assertEqual("default", src)
+
+    def test_next_day_deadline_nearest_occurrence_across_midnight(self):
+        # 本地 2026-12-23 01:32:28.509 派发（UTC 17:32:28.509），「到次日 03:00 截止」
+        # 意图是最近一次 03:00（当天凌晨，约 88 分钟后），不是下一日历日、多算 24 小时。
+        dispatched_ms = 1797960748509
+        raw = "约 80 分钟（到次日 03:00 截止；当前约 01:40，预计 02:45 前交付；到点未见文件即主动检查）。"
+        seconds = dispatch_ledger.parse_deadline_seconds(raw, dispatched_ms)
+        self.assertIsNotNone(seconds)
+        self.assertAlmostEqual(5251.491, seconds, places=3)
+        self.assertAlmostEqual(88.0, round(seconds / 60.0, 1), delta=1.0)
+        timeout_at = dispatch_ledger.iso_from_ms(
+            dispatched_ms + int(round(seconds * 1000)))
+        self.assertEqual("2026-12-22T19:00:00+00:00", timeout_at)
+        record = ledger(
+            "midnight", str(self.root / "x"), dispatched_at_ms=dispatched_ms,
+            timeout_seconds=7200)
+        record["wait_timeout_raw"] = raw
+        got_seconds, source = dispatch_ledger.record_timeout_seconds(record)
+        self.assertAlmostEqual(seconds, got_seconds, places=3)
+        self.assertEqual("deadline", source)
+        built = dispatch_ledger.build_record(
+            "midnight-new", {**FIELDS, "timeout": raw}, "消息", now_ms=dispatched_ms)
+        self.assertAlmostEqual(seconds, built["wait_timeout_seconds"], places=3)
+        self.assertEqual("2026-12-22T19:00:00+00:00", built["timeout_at"])
+
+        # 本地 2026-12-22 23:59 派发（UTC 15:59），「次日 03:00」取下一日 03:00，约 181 分钟。
+        late_ms = dispatch_ledger.parse_iso_ms("2026-12-22T15:59:00+00:00")
+        late_seconds = dispatch_ledger.parse_deadline_seconds(
+            "到次日 03:00 截止", late_ms)
+        self.assertAlmostEqual(181 * 60.0, late_seconds, places=3)
+        self.assertAlmostEqual(181.0, round(late_seconds / 60.0, 1))
+        self.assertEqual(
+            "2026-12-22T19:00:00+00:00",
+            dispatch_ledger.iso_from_ms(late_ms + int(round(late_seconds * 1000))))
+
+        # 派发本地时刻恰好等于目标 HH:MM 时取下一日（不是 0 或回退）。
+        exact_ms = dispatch_ledger.parse_iso_ms("2026-12-22T19:00:00+00:00")
+        self.assertAlmostEqual(
+            86400.0,
+            dispatch_ledger.parse_deadline_seconds("次日 03:00 截止", exact_ms),
+            places=3)
+
+        # 文档只推荐「到次日 HH:MM 截止 / 次日 HH:MM 截止」：裸 HH:MM 与
+        # 带日期时间均不被识别，回退既有台账秒数 / 数字时长 / 默认逻辑。
+        self.assertIsNone(dispatch_ledger.parse_deadline_seconds(
+            "03:00 截止", dispatched_ms))
+        self.assertIsNone(dispatch_ledger.parse_deadline_seconds(
+            "2026-12-23 03:00 截止", dispatched_ms))
+        bare = ledger("bare-hhmm", str(self.root / "x"),
+                      dispatched_at_ms=dispatched_ms, timeout_seconds=7200)
+        bare["wait_timeout_raw"] = "约 80 分钟（03:00 截止）"
+        self.assertEqual((7200.0, "ledger"),
+                         dispatch_ledger.record_timeout_seconds(bare))
+        bare["wait_timeout_seconds"] = None
+        self.assertEqual((80 * 60.0, "ledger"),
+                         dispatch_ledger.record_timeout_seconds(bare))
+        datetime_raw = ledger("datetime-raw", str(self.root / "x"),
+                              dispatched_at_ms=dispatched_ms, timeout_seconds=900)
+        datetime_raw["wait_timeout_seconds"] = None
+        datetime_raw["wait_timeout_raw"] = "2026-12-23 03:00 截止"
+        self.assertEqual((45 * 60.0, "default"),
+                         dispatch_ledger.record_timeout_seconds(datetime_raw))
 
     def test_real_packs_dir_scans_read_only_without_traceback(self):
         packs = dispatch_ledger.default_packs_dir()
@@ -944,6 +1153,14 @@ class ScanPacksTest(unittest.TestCase):
             self.assertNotIn("stage16-weekly-scroll.zip", http_calls)
             self.assertIn(stage16["category"], ("missing", "ok", "mismatch"))
             self.assertNotEqual("HTTP_STATUS", stage16["reason_code"])
+        if "warm-2027-production-v11-curated" in by_slug:
+            v11 = by_slug["warm-2027-production-v11-curated"]
+            self.assertEqual("deadline", v11["timeout_source"])
+            self.assertAlmostEqual(88.0, v11["timeout_minutes"], delta=1.0)
+            self.assertEqual("2026-12-22T19:00:00+00:00", v11["timeout_at"])
+            if Path(v11["target"]).is_file():
+                self.assertEqual("delivered", v11["state"])
+                self.assertEqual("OK", v11["reason_code"])
         if "warm-2027-production-v4-final" in by_slug and Path(warm or "").is_file():
             self.assertEqual("delivered", by_slug["warm-2027-production-v4-final"]["state"])
             self.assertEqual("OK", by_slug["warm-2027-production-v4-final"]["reason_code"])
@@ -1001,6 +1218,23 @@ class ScanPacksTest(unittest.TestCase):
         again = dispatch_ledger.scan_packs(
             self.packs, now_ms=self.now_ms, alert_state_file=state)
         self.assertEqual("silence", again["findings"][0]["alert"]["decision"])
+
+    def test_alert_identity_uses_canonical_key_and_pipeline_fingerprint(self):
+        slug = "sample-pack"
+        target = str(self.root / "不存在.txt")
+        make_pack(self.packs, slug, ledger(
+            slug, target, dispatched_at_ms=self.now_ms - 7200_000,
+            timeout_seconds=5400))
+        state = self.root / "alerts.json"
+        result = dispatch_ledger.scan_packs(
+            self.packs, now_ms=self.now_ms, alert_state_file=state)
+        alert = result["findings"][0]["alert"]
+        self.assertEqual(f"dispatch-pack:{slug}", alert["key"])
+        self.assertEqual(
+            f"overdue_no_receipt|missing|NOT_FOUND|{target}|90.0",
+            alert["fingerprint"])
+        self.assertNotIn("timeout=", alert["fingerprint"])
+        self.assertIsNone(alert["stored_fingerprint"])
 
     def test_corrupt_alert_state_is_error(self):
         make_pack(self.packs, "overdue", ledger(

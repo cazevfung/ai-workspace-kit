@@ -109,8 +109,9 @@ def parse_timeout_seconds(text):
 def parse_deadline_seconds(text, dispatched_at_ms):
     """解析「到次日 HH:MM 截止」/「次日 HH:MM 截止」等明确截止时间。
 
-    以派发时刻（UTC 时间戳）在 Asia/Shanghai 的日历次日该时刻计算超时秒数；
-    没有可识别截止时间、时刻非法或已过期时返回 None，由调用方回退既有逻辑。
+    以派发时刻（UTC 时间戳）在 Asia/Shanghai 取派发后最近一次该 HH:MM：
+    当日该时刻严格晚于派发本地时刻则取当日，否则取下一日；没有可识别截止时间、
+    时刻非法或已过期时返回 None，由调用方回退既有逻辑。
     """
     raw = str(text or "")
     if not raw or BAD_TIMEOUT_RE.search(raw):
@@ -129,9 +130,10 @@ def parse_deadline_seconds(text, dispatched_at_ms):
         return None
     dispatched = datetime.datetime.fromtimestamp(
         dispatched_ms / 1000.0, tz=SHANGHAI_TZ)
-    next_day = dispatched.date() + datetime.timedelta(days=1)
     deadline = datetime.datetime.combine(
-        next_day, datetime.time(hour, minute), tzinfo=SHANGHAI_TZ)
+        dispatched.date(), datetime.time(hour, minute), tzinfo=SHANGHAI_TZ)
+    if deadline <= dispatched:
+        deadline += datetime.timedelta(days=1)
     deadline_ms = int(deadline.timestamp() * 1000)
     seconds = (deadline_ms - dispatched_ms) / 1000.0
     if seconds <= 0:
@@ -516,9 +518,20 @@ def verify_record(record, http_timeout=HTTP_TIMEOUT_SECONDS):
             combined = " ".join([method, failure_handling or ""])
             sha_match = SHA256_RE.search(combined)
             expect_sha256 = sha_match.group(1).lower() if sha_match else None
+        files = dir_spec["files"]
+        if not files:
+            receipt = _receipt_info(record)
+            if receipt["present"]:
+                names = delivery_verification.extract_filenames_from_note(
+                    receipt.get("note") or "")
+                base = dir_spec["directory"].rstrip("/\\")
+                files = [
+                    {"name": name, "path": f"{base}/{name}"}
+                    for name in names
+                ]
         return delivery_verification.verify_local_dir(
             dir_spec["directory"],
-            dir_spec["files"],
+            files,
             expect_size=expect_size,
             expect_sha256=expect_sha256,
         )

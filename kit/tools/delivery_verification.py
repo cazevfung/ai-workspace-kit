@@ -24,6 +24,7 @@ import urllib.request
 from pathlib import Path
 
 WORKSPACE_HINT = "{{WORKSPACE}}"
+
 PLACEHOLDER = re.compile(r"\bTODO\b|\bTBD\b|\[待定\]|\{\{[^}]*\}\}|<[^<>]{1,80}>")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 URL_TERMINATORS = r"\s；;，,。、：（）【】\[\]「」『』《》〈〉〔〕！？`\"“”‘’<>"
@@ -77,6 +78,24 @@ LOCAL_DIR_VERIFICATION_RE = re.compile(
     re.I,
 )
 URL_CANDIDATE_RE = re.compile(rf"https?://[^{URL_TERMINATORS}]+")
+DIRECTORY_CONTEXT_RE = re.compile(
+    r"(?:母机|本机|本地|协调方|协调侧|上传)\s*(?:收件|上传|落地|uploads?)?\s*目录"
+    r"|收件目录|目录落点"
+)
+EXPECTED_MARKER_RE = re.compile(r"预期(?:文件|交付|产出|结果|文件名)?\s*[:：]?\s*")
+EXPECTED_SEGMENT_SPLIT_RE = re.compile(
+    r"[；;。\n\r]|预览|回执|https?://|）|\)"
+)
+FILENAME_TOKEN_RE = re.compile(
+    r"^[^\s/\\:*?\"<>|`'“”‘’，。；、（）()与和及]+\.[A-Za-z0-9]{1,8}$"
+)
+FILENAME_FIND_RE = re.compile(
+    r"(?<![^\s/\\:*?\"<>|`'“”‘’，。；、（）()与和及])"
+    r"[^\s/\\:*?\"<>|`'“”‘’，。；、（）()与和及]+\.[A-Za-z0-9]{1,8}"
+)
+SELF_CHOSEN_NAME_RE = re.compile(
+    r"文件名自定|名字自定|自定(?:文件名|命名|名称)|以回执(?:中)?(?:登记|给出|注明)?(?:的)?文件名"
+)
 REMOTE_VERIFICATION_RE = re.compile(
     r"远端回执"
     r"|远端[^。；;\n]{0,20}(?:核对|核验|检查|确认|复核|验证)"
@@ -196,14 +215,80 @@ def expected_file_names_from_urls(urls):
     return names
 
 
-def resolve_declared_local_dir_targets(method, raw_target, failure_handling=None):
-    """多文件母机收件目录核验：目录 + 由各交付 URL basename 组成的预期文件清单。
+def extract_declared_directory(raw_target):
+    """从 `raw_target` 取明确标注为收件目录的本地绝对路径。
 
-    仅当同时满足：① `raw_target` 显式写「母机收件目录为 <本地绝对路径>」；
-    ② 同时列出多个 HTTP(S) 交付 URL（basename 去重后 ≥2 个文件）；
-    ③ 核验方式 / 失败处理声明逐一核对目录或核对上传目录内各文件；
-    ④ 没有显式 `--path <绝对路径>`、也没有单文件母机收件落点标注时，才启用。
-    单文件本地、远端/人工与纯 URL 包保持各自原行为。
+    支持「母机收件目录为/是/：<路径>」的既有标记、路径以 `/` 或反斜杠结尾，
+    以及路径前后紧邻「母机收件目录 / 收件目录 / 目录落点」标记的写法。
+    """
+    source = str(raw_target or "")
+    marked = extract_marked_local_dir(source)
+    if marked:
+        return marked
+    candidates = []
+    for match in WRAPPED_TOKEN_RE.finditer(source):
+        token = next((group for group in match.groups() if group is not None), "")
+        candidate = _trim_target(token.strip())
+        if candidate and WRAPPED_LOCAL_FULL_RE.fullmatch(candidate):
+            candidates.append((match.start(), match.end(), candidate))
+    for match in ABSOLUTE_TARGET_RE.finditer(source):
+        candidate = _trim_target(match.group(1))
+        if candidate and not candidate.lower().startswith(("http://", "https://")):
+            candidates.append((match.start(), match.end(), candidate))
+    for start, end, candidate in sorted(candidates, key=lambda item: item[0]):
+        if candidate.endswith(("/", "\\")):
+            return candidate.rstrip("/\\")
+        context = source[max(0, start - 16):min(len(source), end + 24)]
+        if DIRECTORY_CONTEXT_RE.search(context):
+            return candidate.rstrip("/\\")
+    return None
+
+
+def _filename_tokens_from_segment(segment):
+    names = []
+    for match in WRAPPED_TOKEN_RE.finditer(segment):
+        token = next((group for group in match.groups() if group is not None), "").strip()
+        if token and FILENAME_TOKEN_RE.fullmatch(token) and token not in names:
+            names.append(token)
+    for match in FILENAME_FIND_RE.finditer(segment):
+        token = _trim_target(match.group(0))
+        if token and FILENAME_TOKEN_RE.fullmatch(token) and token not in names:
+            names.append(token)
+    return names
+
+
+def extract_expected_file_names_from_text(raw_target):
+    """从 `raw_target` 的「预期 …」文本里提取明确列出的单/多预期文件名。"""
+    source = str(raw_target or "")
+    match = EXPECTED_MARKER_RE.search(source)
+    if not match:
+        return []
+    segment = EXPECTED_SEGMENT_SPLIT_RE.split(source[match.end():], maxsplit=1)[0]
+    return _filename_tokens_from_segment(segment)
+
+
+def extract_filenames_from_note(note):
+    """从回执 note 等自由文本里提取明确写出的文件名（丢弃 URL 与目录路径）。"""
+    return _filename_tokens_from_segment(str(note or ""))
+
+
+def _normalized_directory(path):
+    return str(path or "").replace("\\", "/").rstrip("/").lower()
+
+
+def resolve_declared_local_dir_targets(method, raw_target, failure_handling=None):
+    """母机收件目录核验：目录 + 明确预期文件名清单。
+
+    支持两类目录落点写法：
+    1. `raw_target` 明确写「母机收件目录 / 收件目录 / 目录路径」并在文本「预期 …」
+       列出明确预期文件名（单/多 `zip`，反引号/引号、顿号/与等分隔），按这些文件
+       逐一核验；
+    2. 既有 R-052：`raw_target` 同时列多个 HTTP(S) URL 并给出母机收件目录，按
+       各 URL basename 去重成 ≥2 个预期文件，且核验方式/失败处理声明逐目录核对。
+
+    此外，目录本身就是首要落点或写明「文件名自定」时也归为 `local_dir`（预期文件
+    清单为空，不当作文件、不因目录存在通过；可再由回执登记文件名核验）。
+    显式 `--path <绝对路径>`、单文件母机收件落点、纯 URL 保持原行为。
     """
     method_text = str(method or "")
     failure_text = str(failure_handling or "")
@@ -213,30 +298,56 @@ def resolve_declared_local_dir_targets(method, raw_target, failure_handling=None
     raw = str(raw_target or "")
     if extract_marked_local_target(raw):
         return None
-    directory = extract_marked_local_dir(raw)
+    directory = extract_declared_directory(raw)
     if not directory:
         return None
-    urls = extract_http_urls(raw)
-    if len(urls) < 2:
-        return None
-    names = expected_file_names_from_urls(urls)
-    if len(names) < 2:
-        return None
-    combined = "\n".join([method_text, failure_text])
-    if not LOCAL_DIR_VERIFICATION_RE.search(combined):
-        return None
     base = directory.rstrip("/\\")
-    files = [
-        {"name": name, "path": f"{base}/{name}"}
-        for name in names
-    ]
-    return {
-        "kind": "local_dir",
-        "directory": base,
-        "urls": urls,
-        "files": files,
-        "expected_names": names,
-    }
+    urls = extract_http_urls(raw)
+    text_names = extract_expected_file_names_from_text(raw)
+    if text_names:
+        return {
+            "kind": "local_dir",
+            "directory": base,
+            "urls": urls,
+            "files": [
+                {"name": name, "path": f"{base}/{name}"}
+                for name in text_names
+            ],
+            "expected_names": text_names,
+        }
+    if len(urls) >= 2:
+        names = expected_file_names_from_urls(urls)
+        if len(names) >= 2:
+            combined = "\n".join([method_text, failure_text])
+            if LOCAL_DIR_VERIFICATION_RE.search(combined):
+                return {
+                    "kind": "local_dir",
+                    "directory": base,
+                    "urls": urls,
+                    "files": [
+                        {"name": name, "path": f"{base}/{name}"}
+                        for name in names
+                    ],
+                    "expected_names": names,
+                }
+    primary = extract_absolute_target(raw)
+    if primary and _normalized_directory(primary) == _normalized_directory(base):
+        return {
+            "kind": "local_dir",
+            "directory": base,
+            "urls": urls,
+            "files": [],
+            "expected_names": [],
+        }
+    if SELF_CHOSEN_NAME_RE.search(raw):
+        return {
+            "kind": "local_dir",
+            "directory": base,
+            "urls": urls,
+            "files": [],
+            "expected_names": [],
+        }
+    return None
 
 
 def resolve_declared_local_target(method, raw_target, failure_handling=None):
@@ -477,7 +588,8 @@ def verify_local_dir(directory, expected_files, expect_size=None, expect_sha256=
     if not files:
         return _result(
             "local_dir", shown_dir, "NO_TARGET",
-            f"核验失败（取不到）：母机收件目录 {shown_dir} 没有可用的预期文件清单",
+            f"核验失败（取不到）：母机收件目录 {shown_dir} 没有明确的预期文件清单"
+            f"（自定文件名需在回执登记文件名；目录存在不算通过）",
             [{"name": "expected_files", "expected": ">=1", "actual": 0, "ok": False}],
             actual,
         )
@@ -701,8 +813,21 @@ def render_injection(info):
             "--receipt-at \"<回执时间 ISO>\" --note \"<回执要点>\" 登记 receipt.json（不改 dispatch.json）"
         )
     else:
+        dir_spec = None if declared_local else resolve_declared_local_dir_targets(
+            fields.get("method") or "", fields["target"], fields.get("failure") or "")
         target = declared_local or extract_absolute_target(fields["target"])
-        if target:
+        if dir_spec and dir_spec.get("files"):
+            hints = [
+                f'python {WORKSPACE_HINT}/tools/verify_delivery.py --path "{item["path"]}"'
+                for item in dir_spec["files"]
+            ]
+            lines.append("交付核验命令提示：" + "；".join(hints))
+        elif dir_spec:
+            lines.append(
+                "交付核验命令提示：母机收件目录需逐一核对目录内预期文件"
+                "（自定文件名在回执登记文件名后按该文件核验），目录存在不算通过"
+            )
+        elif target:
             if not declared_local and target.lower().startswith(("http://", "https://")):
                 hint = f'python {WORKSPACE_HINT}/tools/verify_delivery.py --url "{target}"'
             else:

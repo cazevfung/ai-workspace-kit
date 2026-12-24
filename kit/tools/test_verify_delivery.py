@@ -258,7 +258,7 @@ class VerifyDeliveryTests(unittest.TestCase):
             hint_line)
 
     def test_remote_manual_verification_detection_and_boundaries(self):
-        remote_raw = "`%USERPROFILE%\\xdt`（若 C 盘空间不足则改为远端选定盘）"
+        remote_raw = "`C:\\Users\\XD\\xdt`（若 C 盘空间不足则改为远端选定盘）"
         self.assertTrue(delivery_verification.is_remote_manual_verification(
             "远端回执给出仓库绝对路径、安装日志；协调侧核对远端回执与路径",
             remote_raw, "协调侧核对后通知用户补登录或权限，再重发续做"))
@@ -279,7 +279,7 @@ class VerifyDeliveryTests(unittest.TestCase):
 
     def test_render_injection_remote_hint_uses_receipt_registration(self):
         info = {"path": "delivery-verification.md", "fields": {
-            "target": "`%USERPROFILE%\\xdt`（远端选定盘）",
+            "target": "`C:\\Users\\XD\\xdt`（远端选定盘）",
             "method": "远端回执给出仓库绝对路径；协调侧核对远端回执与路径",
             "failure": "回报阻塞原因并重发续做", "timeout": "120 分钟",
             "timeout_check": "查远端会话状态与队列", "escalation": "催办并通知用户",
@@ -326,6 +326,64 @@ class VerifyDeliveryTests(unittest.TestCase):
         # 单个 URL + 目录标记不算多文件目录交付。
         self.assertIsNone(delivery_verification.resolve_declared_local_dir_targets(
             method,
+            "http://172.26.234.212:18766/upload/a.zip（母机收件目录为 D:/out/uploads/）", ""))
+
+    def test_text_expected_filenames_directory_detection_and_boundaries(self):
+        raw_single = (
+            "`D:/ws/out/uploads/`（母机收件目录，预期 `LF03_validation_v4.zip`；"
+            "预览 http://172.26.148.100:8799/；如仅本地落盘须回执绝对路径+清单）"
+        )
+        method = "核对目录下 zip 存在；按回执核字节数与 SHA-256"
+        spec = delivery_verification.resolve_declared_local_dir_targets(
+            method, raw_single, "缺文件时回报并重传")
+        self.assertIsNotNone(spec)
+        self.assertEqual("local_dir", spec["kind"])
+        self.assertEqual("D:/ws/out/uploads", spec["directory"])
+        self.assertEqual(["LF03_validation_v4.zip"], spec["expected_names"])
+        self.assertEqual(
+            "D:/ws/out/uploads/LF03_validation_v4.zip",
+            spec["files"][0]["path"])
+
+        raw_multi = (
+            "`D:/out/uploads/`（收件目录，预期 “A_验证.zip” 与 'B-2.zip'；"
+            "预览 http://example.invalid/）"
+        )
+        multi = delivery_verification.resolve_declared_local_dir_targets(
+            "", raw_multi, "")
+        self.assertIsNotNone(multi)
+        self.assertEqual(["A_验证.zip", "B-2.zip"], multi["expected_names"])
+        self.assertEqual(
+            ["D:/out/uploads/A_验证.zip", "D:/out/uploads/B-2.zip"],
+            [item["path"] for item in multi["files"]])
+
+        raw_bare = "母机收件目录为 `D:/out/uploads`，预期 A.zip、B.zip"
+        bare = delivery_verification.resolve_declared_local_dir_targets(
+            "", raw_bare, "")
+        self.assertIsNotNone(bare)
+        self.assertEqual(["A.zip", "B.zip"], bare["expected_names"])
+
+        # 自定文件名目录包不丢成普通 local 文件、也不当已通过；预期清单为空。
+        raw_custom = (
+            "`D:/out/uploads/`（母机收件目录；新验证 zip 文件名自定并回执；"
+            "预览 http://example.invalid/）"
+        )
+        custom = delivery_verification.resolve_declared_local_dir_targets(
+            "核对落点文件存在、字节数与 SHA-256", raw_custom, "回报并重传")
+        self.assertIsNotNone(custom)
+        self.assertEqual("local_dir", custom["kind"])
+        self.assertEqual([], custom["expected_names"])
+        self.assertEqual([], custom["files"])
+
+        # 既有边界保持：显式 --path、单文件母机收件落点、单 URL + 目录标记不进入。
+        self.assertIsNone(delivery_verification.resolve_declared_local_dir_targets(
+            "verify_delivery.py --path D:/out/only.zip 逐一核对", raw_single, ""))
+        self.assertIsNone(delivery_verification.resolve_declared_local_dir_targets(
+            "核对本地文件存在、字节数与 SHA-256",
+            "D:/out/a.zip（母机收件落点为 D:/out/a.zip）", ""))
+        self.assertIsNone(delivery_verification.resolve_declared_local_dir_targets(
+            "核对本地文件存在", "D:/out/a.zip（落盘 D:/out/a.zip）", ""))
+        self.assertIsNone(delivery_verification.resolve_declared_local_dir_targets(
+            "母机用 verify_delivery.py 核对 uploads 落点文件存在、字节数与回执一致并核对 SHA-256",
             "http://172.26.234.212:18766/upload/a.zip（母机收件目录为 D:/out/uploads/）", ""))
 
     def test_verify_local_dir_requires_every_expected_file(self):

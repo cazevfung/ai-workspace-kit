@@ -32,6 +32,50 @@ OTHER_WORKDIR = "%USERPROFILE%/Documents/别的项目"
 # 夹具里的「现在」：固定值，避免用例随真实时间漂移。
 NOW = 1795256444513
 
+# 2026-12-23 真实会话文本（只读摘录，不改会话库）：
+# `85b1fba2` 07:51 早间总结：全文无问号，正文含「待你补的素材（未伪造）」，
+# 末段是完整记录路径，是正常完成总结，不是问句。
+REAL_MORNING_SUMMARY_TEXT = r"""早上好，夜间进度总结如下（通报已记录，看护心跳已在 07:52 暂停）。
+
+## 一、年会开场片：已完成，可直接挑片
+目录：`D:\心动小镇2027年会开场片\夜间对比_20261223\`（根目录也有副本）
+
+**8 个新版本 + v5.2 基线**，全部通过严格验收：102.000s / 1280×720 / 25fps / W2 母版直封，无黑条/V64/隐藏切镜/重复素材/原字幕。
+
+| 版本 | 说明 | 验收经历 |
+|---|---|---|
+| **v13 纯净合并版（默认首选）** | v7.1 新片头片尾 + v6.1 电影感中段 + v10.1 公益双联分屏 + v9 一处 iris + v12 光带接缝；去掉所有章节 UI，画面最干净 | 一次过 |
+| **v12 精修合并版（结构备选）** | 同 v13 内容，保留四章手帐章节卡/书签/时间轴 | 一次过 |
+| v6.1 电影感设计剪辑版 | 运镜/转场/1:05 屏幕穿越 | 首交打回（两处鬼影叠化）→ v6.1 过 |
+| v7.1 全新片头片尾版 | 霜窗→雪夜→蝶变 / 向前跑→2027→点灯 | 首交打回（三处月份错）→ v7.1 过 |
+| v8.1 年度手帐章节版 | 四章手帐视觉系统 | 首交打回（日期/字幕/章节卡遮挡）→ v8.1 过 |
+| v9 无缝一镜·时间流版 | 23 处 match cut/遮挡转场 | 一次过 |
+| v10.1 节拍高光·年度预告版 | 拍点快切/速度渐变/公益双联分屏 | 首交打回（月份/字幕残留）→ v10.1 过 |
+| v11 精选合并终版 | v13 的前一版 | 过 |
+
+对比辅助文件都在 `夜间对比_20261223\` 下：`明早对比包.md`、`明早对比总表_九版同时间点抽帧.jpg`、`明早对比_九版同屏同步播放_720P.mp4`、`深度质量审计报告_20261223.md`。
+
+**待你补的素材（未伪造）**：3 张脱敏舆情截图（年初卡池反馈 / 口碑下滑 / 周年庆节奏）+ 可选汉堡王门店实拍。放进 `D:\心动小镇年会素材\` 后替换占位即可出最终交付版。
+
+## 二、AAA PSD：通宵推进中，仍按最高标准把关
+- **P0#1 周更长图**：主样张 8.4 收下；泛化样张冰雪 8.4、新春 8.0 已过 → 整包已收下（`stage16-weekly-scroll.zip` 45,073,818 B）。
+- **P0#2 活动规则长图**：主样张 8.5 收下；泛化新春 8.2 已过；只剩冰雪泛化标题「冬日滑雪挑战」与内容/截图主题不一致，刚改完待重传该包，随后放行并开 **P1 获奖名单 / 活动日历**。
+- 全程多轮打回返修（逐图免责、同档≥8、标题改走标题流水线透明 PNG、真实素材、严禁负优化、不涨回滚最佳快照），没有轻易放行。
+- 收件目录：`{{WORKSPACE}}/.data/untracked/_session-a3e1/aaa-skill-sync/uploads/`；AAA 产物在 `D:/社区图设计研究/experiments/stage16-formats/`。
+- 后续：两包放行后开 P1，全部格式过线后按你的要求自选两个新方向继续做。
+
+完整记录在 `{{WORKSPACE}}/.data/untracked/_session-85b1/morning-summary-20261223.md` 与同目录 `watch-state.json`。"""
+
+# `3ff60bab` 末条：无问号，但末段明确在等用户在 A-AAA 完成 GitHub 登录/授权后回一声，是真等待。
+REAL_WAITING_MESSAGE_TEXT = r"""进度检查结果：远端会话已结束，与之前发回的回执一致，没有新的变化。
+
+- 会话状态：`finished`，已空闲约 31 分钟，队列为空，没有挂着待答问题。
+- 已完成：C 盘剩余约 762.8 GB、D 盘剩余约 928.5 GB；`git`、`git lfs` 已有，本次新装了 `gh` 2.108.0 并加入用户 PATH。
+- 当前阻塞点：A-AAA 上没有登录 GitHub 账号，也看不到私有的 `xindong/xdt` 仓库，因此还没有克隆仓库、没有拉取 ugc 档 LFS、没有运行 `bash LizUGC/Tools/setup.sh`。
+- 另外待确认：`multibox` 和 `XDT2 Windows 引擎` 尚未安装，需要确认获取或安装方式。
+
+因为已经报告阻塞，这次没有重复催办。默认继续等你在 A-AAA 上完成 `gh auth login`、拿到 `xindong/xdt` 写权限，并确认 `multibox` 和 XDT2 的来源；完成后回我一声，我会沿用原来的远端会话继续做克隆和 `setup.sh` 验收。"""
+
 
 def stamp(minutes_ago: float) -> int:
     return int(NOW - minutes_ago * 60000)
@@ -625,6 +669,49 @@ class QuestionDetectionTest(unittest.TestCase):
         """五个用例口径挂在常量上，改了常量就该被这条看见。"""
         for marker in ("要不要", "等你", "你定", "回一句", "需要你"):
             self.assertIn(marker, idle_watch.QUESTION_MARKERS)
+
+    def test_real_morning_summary_is_not_question(self):
+        """真实 85b1fba2 早间总结无问号、正文有「待你补的素材」、末段是路径：不是问句。"""
+        self.assertFalse(idle_watch.is_question(REAL_MORNING_SUMMARY_TEXT))
+
+    def test_real_waiting_message_is_question(self):
+        """真实 3ff60bab 末条「继续等你…完成后回我一声」是真等待，仍是问句。"""
+        self.assertTrue(idle_watch.is_question(REAL_WAITING_MESSAGE_TEXT))
+
+    def test_statement_de_dai_ni_is_not_question(self):
+        """陈述语境里的「待你补的素材/补充的截图」不是问句。"""
+        for statement in (
+            "待你补的素材已经列好。",
+            "待你补充的截图在素材目录。",
+            "**待你补的素材（未伪造）**：3 张脱敏舆情截图。\n\n完整记录在 `watch-state.json`。",
+        ):
+            self.assertFalse(idle_watch.is_question(statement))
+
+    def test_waiting_phrase_at_closing_is_question(self):
+        """收尾段真正在等用户表态（待你确认/等你回复）仍算问句；前面正文陈述不算。"""
+        self.assertTrue(idle_watch.is_question("待你确认"))
+        self.assertTrue(idle_watch.is_question("等你回复"))
+        self.assertTrue(idle_watch.is_question("进度都梳理好了。\n\n待你确认后我再开下一包。"))
+        self.assertFalse(idle_watch.is_question("进度都梳理好了。\n\n详细记录已写入文件。"))
+        self.assertTrue(idle_watch.is_question("要不要继续？\n\n完整记录在 `watch-state.json`。"))
+
+    def test_real_texts_scan_judgement(self):
+        """真实文本走 scan：85b1fba2 正常总结不报，3ff60bab 真等待报 assistant_question。"""
+        good = "85b1fba2-6af9-413f-980d-20f0c6f01dc8"
+        waiting = "3ff60bab-71d4-483b-a7e7-4cafb70fad10"
+        sessions = [
+            session_row(good, title="盯紧年会视频和PSD任务进度"),
+            session_row(waiting, title="小镇UGC介绍与飞书文档资源"),
+        ]
+        messages = [
+            message_row(good, "assistant", 180, content=text(REAL_MORNING_SUMMARY_TEXT)),
+            message_row(waiting, "assistant", 180, content=text(REAL_WAITING_MESSAGE_TEXT)),
+        ]
+        result = scan_fixture(sessions, messages)
+        self.assertEqual(flagged_ids(result), [waiting])
+        item = result["waiting"][0]
+        self.assertEqual(item["reason"], "assistant_question")
+        self.assertTrue(item["stalled"])
 
 
 class MetaKindPrecedenceTest(unittest.TestCase):

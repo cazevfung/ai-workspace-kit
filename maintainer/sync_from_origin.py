@@ -101,6 +101,10 @@ KEEP_AS_IS = {
         "测试夹具路径用 D:/ws、D:/home/demo 这类公开绝对路径（保留 {{WORKSPACE}}/tools/ 命令占位符）；同步改写字面量会让绝对路径识别断掉",
     "kit/tools/test_dispatch_ledger.py":
         "测试夹具路径用 D:/ws、D:/home/demo 这类公开绝对路径；同步改写字面量会让绝对路径识别断掉",
+    "kit/tools/test_register_installed_skill.py":
+        "套件源码仓库里项目内技能放在仓库根 skills/workspace/，装出来的工作区才在 .agents/skills/；测试按两处布局解析 skill-routing 路径，并在所列目录确实存在时才传给 check_routing",
+    "skills/workspace/skill-routing/installed-skills.md":
+        "套件多一个工作区技能 bootstrap-workspace（原工作区没有），在处置表登记一行并写明明确不接，否则装出来的工作区跑 check_routing 会报 undispositioned-skill",
 }
 
 

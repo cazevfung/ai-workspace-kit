@@ -176,6 +176,133 @@ class PatrolAlertTest(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertIn("--now", err)
 
+    def test_wait_and_session_aliases_normalize_to_canonical_session_key(self):
+        sid = "11111111-2222-3333-4444-555555555555"
+        canonical = f"session:{sid}"
+        alias = f"wait:{sid}"
+        fp = "main_task|assistant_question|STALLED|示例会话"
+        code, out, _ = self.record(key=alias, fingerprint=fp,
+                                   now="2026-12-22T18:20:00+08:00")
+        self.assertEqual(code, 0)
+        self.assertEqual(canonical, json.loads(out)["key"])
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual([canonical], list(state["alerts"].keys()))
+        for key in (alias, canonical):
+            code, out, _ = self.check(key=key, fingerprint=fp,
+                                      now="2026-12-22T20:20:00+08:00")
+            self.assertEqual(code, 0)
+            payload = json.loads(out)
+            self.assertEqual(canonical, payload["key"])
+            self.assertEqual("silence", payload["decision"])
+            self.assertEqual("cooldown_active", payload["reason"])
+            self.assertEqual(fp, payload["stored_fingerprint"])
+            self.assertEqual("2026-12-22T16:20:00+00:00", payload["next_allowed_at"])
+
+    def test_load_merges_alias_entries_newer_wins_and_canonical_on_tie(self):
+        sid = "abcdef"
+        canonical = f"session:{sid}"
+        alias = f"wait:{sid}"
+        state = {
+            "version": 1,
+            "alerts": {
+                canonical: {"fingerprint": "old-canonical",
+                            "last_notified_at": "2026-12-22T10:00:00+00:00"},
+                alias: {"fingerprint": "new-alias",
+                        "last_notified_at": "2026-12-22T12:00:00+00:00"},
+            },
+        }
+        self.state.write_text(json.dumps(state), encoding="utf-8")
+        before = self.state.read_bytes()
+        code, out, _ = self.check(key=canonical, fingerprint="new-alias",
+                                  now="2026-12-22T13:00:00+00:00")
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual("silence", payload["decision"])
+        self.assertEqual(canonical, payload["key"])
+        self.assertEqual("new-alias", payload["stored_fingerprint"])
+        self.assertEqual("2026-12-22T12:00:00+00:00", payload["last_notified_at"])
+        self.assertEqual("2026-12-22T18:00:00+00:00", payload["next_allowed_at"])
+        self.assertEqual(before, self.state.read_bytes())
+
+        tie_state = {
+            "version": 1,
+            "alerts": {
+                alias: {"fingerprint": "alias-fp",
+                        "last_notified_at": "2026-12-22T12:00:00+00:00"},
+                canonical: {"fingerprint": "canonical-fp",
+                            "last_notified_at": "2026-12-22T12:00:00+00:00"},
+            },
+        }
+        self.state.write_text(json.dumps(tie_state), encoding="utf-8")
+        code, out, _ = self.check(key=alias, fingerprint="canonical-fp",
+                                  now="2026-12-22T13:00:00+00:00")
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual("silence", payload["decision"])
+        self.assertEqual(canonical, payload["key"])
+        self.assertEqual("canonical-fp", payload["stored_fingerprint"])
+
+    def test_record_writes_canonical_and_cleans_same_object_alias(self):
+        sid = "abcdef"
+        canonical = f"session:{sid}"
+        alias = f"wait:{sid}"
+        state = {
+            "version": 1,
+            "alerts": {
+                canonical: {"fingerprint": "old",
+                            "last_notified_at": "2026-12-21T00:00:00+00:00"},
+                alias: {"fingerprint": "older",
+                        "last_notified_at": "2026-12-20T00:00:00+00:00"},
+                "ticket:OTHER": {"fingerprint": "keep",
+                                  "last_notified_at": "2026-12-21T00:00:00+00:00"},
+            },
+        }
+        self.state.write_text(json.dumps(state), encoding="utf-8")
+        code, out, _ = self.record(key=alias, fingerprint="fresh",
+                                   now="2026-12-22T00:00:00+08:00")
+        self.assertEqual(code, 0)
+        self.assertEqual(canonical, json.loads(out)["key"])
+        saved = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual({canonical, "ticket:OTHER"}, set(saved["alerts"]))
+        self.assertEqual("fresh", saved["alerts"][canonical]["fingerprint"])
+        self.assertNotIn(alias, saved["alerts"])
+        self.assertEqual("keep", saved["alerts"]["ticket:OTHER"]["fingerprint"])
+
+    def test_check_exposes_stored_fingerprint_and_preserves_decisions(self):
+        code, out, _ = self.check()
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertIn("stored_fingerprint", payload)
+        self.assertIsNone(payload["stored_fingerprint"])
+        self.assertEqual("notify", payload["decision"])
+        self.assertEqual("first_seen", payload["reason"])
+
+        self.assertEqual(self.record(now="2026-12-22T00:00:00+08:00")[0], 0)
+        code, out, _ = self.check(now="2026-12-22T01:00:00+08:00")
+        payload = json.loads(out)
+        self.assertEqual(self.fp, payload["stored_fingerprint"])
+        self.assertEqual("silence", payload["decision"])
+
+        code, out, _ = self.check(now="2026-12-22T02:00:00+08:00",
+                                  fingerprint="blocked|dispatch_execute|状态已变")
+        payload = json.loads(out)
+        self.assertEqual("notify", payload["decision"])
+        self.assertEqual("fingerprint_changed", payload["reason"])
+        self.assertEqual(self.fp, payload["stored_fingerprint"])
+
+        code, out, _ = self.check(now="2026-12-22T06:00:00+08:00")
+        payload = json.loads(out)
+        self.assertEqual("notify", payload["decision"])
+        self.assertEqual("cooldown_expired", payload["reason"])
+        self.assertEqual(self.fp, payload["stored_fingerprint"])
+
+        code, out, _ = run_main([
+            "check", "--key", self.key, "--fingerprint", self.fp,
+            "--state-file", str(self.state), "--now", "2026-12-22T01:00:00+08:00",
+        ])
+        self.assertEqual(code, 0)
+        self.assertIn(f"stored_fingerprint: {self.fp}", out)
+
     def test_human_output_and_state_json(self):
         code, out, _ = self.record()
         self.assertEqual(code, 0)

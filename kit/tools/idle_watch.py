@@ -89,7 +89,10 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB = ROOT / ".data" / "task-center.sqlite3"
 DEFAULT_WORKDIRS = ("{{WORKSPACE}}", "D:/cindy-harmony-app")
 
-# 问句识别：末尾的问号，或下面这些「我在等你表态」的说法。
+# 问句识别：末尾的问号，或收尾段里的「我在等你表态」说法。
+# 判据看收尾语义，不把长总结正文中的「待你补的素材」等陈述当问句：
+# 只在末尾两段（收尾段，兼容问句后附记录路径）查 mark/表态说法；
+# 「待你」也不做裸子串，只认「待你确认/待你回复」这类等待表态搭配。
 # 放成模块常量，测试能直接打到（不靠复述一份正则）。
 QUESTION_MARKS = ("？", "?")
 QUESTION_MARKERS = (
@@ -101,7 +104,11 @@ QUESTION_MARKERS = (
     "回一句",
     "需要你",
     "你说了算",
-    "待你",
+)
+# 「待你」只认等待用户表态的动词搭配，不认「待你补的素材」「待你补充的截图」
+# 这种名词性陈述（85b1fba2 的早间总结曾被裸「待你」子串误判为问句）。
+WAIT_PHRASE_PATTERNS = (
+    re.compile(r"待你\s*(?:回复|回覆|答复|确认|决定|定夺|表态|拍板|说一声|回一声|给个话)"),
 )
 
 # 参与「最后一句人话」判定的角色。thinking / tool_use / tool_result 是过程，
@@ -182,14 +189,32 @@ def message_text(raw) -> str:
     return text
 
 
+def closing_segment(text: str) -> str:
+    """取收尾段：最后一个空行之后的两段（兼容问句后附记录路径）。
+
+    长总结的正文段落（例如「待你补的素材」）不参与问句/等待表态判定；
+    超过两段时只保留末尾两段，正文陈述不会因为某个词把完成总结误判成问句。
+    """
+    paragraphs = [part.strip() for part in re.split(r"\n\s*\n", text) if part.strip()]
+    if not paragraphs:
+        return ""
+    return "\n\n".join(paragraphs[-2:])
+
+
 def is_question(text: str) -> bool:
-    """末句是不是在问：末尾问号，或含「等你表态」的说法。"""
+    """末条是不是在问：问句/等待表态看收尾语义，正文陈述不算。"""
     stripped = (text or "").strip()
     if not stripped:
         return False
-    if stripped.endswith(QUESTION_MARKS):
+    closing = closing_segment(stripped)
+    # 问号收句（含问句后附记录路径时问号在收尾段前一段末尾）优先。
+    if re.search(r"[?？]\s*(?:\n|$)", closing):
         return True
-    return any(marker in stripped for marker in QUESTION_MARKERS)
+    if closing.endswith(QUESTION_MARKS):
+        return True
+    if any(marker in closing for marker in QUESTION_MARKERS):
+        return True
+    return any(pattern.search(closing) for pattern in WAIT_PHRASE_PATTERNS)
 
 
 def is_scheduled_source(value) -> bool:
