@@ -9,7 +9,7 @@ description: 新建或修改 skill：写 frontmatter、定真的会被说出口�
 
 **Writing skills IS Test-Driven Development applied to process documentation.**
 
-**Personal skills live in your runtime's skills directory** (`~/.claude/skills/` on Claude Code) — see [codex-tools.md](../using-superpowers/references/codex-tools.md) or [gemini-tools.md](../using-superpowers/references/gemini-tools.md) for the path on those runtimes. Codex, Copilot CLI, and Gemini CLI all also recognize `~/.agents/skills/` as a cross-runtime alias.
+**On this machine, the single source of truth for global skills is the private Git repository `D:/skill-studio/cindy-skills`** — `~/.agents/skills/<name>` is only an install junction into it, never an independent copy or edit location (see "真源、发布与同步（本机）" below). Codex, Copilot CLI, and Gemini CLI also recognize `~/.agents/skills/` as a cross-runtime alias.
 
 You write test cases (pressure scenarios with subagents), watch them fail (baseline behavior), write the skill (documentation), watch tests pass (agents comply), and refactor (close loopholes).
 
@@ -18,6 +18,33 @@ You write test cases (pressure scenarios with subagents), watch them fail (basel
 **REQUIRED BACKGROUND:** You MUST understand superpowers:test-driven-development before using this skill. That skill defines the fundamental RED-GREEN-REFACTOR cycle. This skill adapts TDD to documentation.
 
 **Official guidance:** For Anthropic's official skill authoring best practices, see references/anthropic-best-practices.md. This document provides additional patterns and guidelines that complement the TDD-focused approach in this skill.
+
+## 真源、发布与同步（本机）
+
+全局 skill 的唯一真源是私有仓库 `D:/skill-studio/cindy-skills`，归属清单在该仓库 `ownership.json`（119 项，三类：仓库托管 / 项目自有 / 宿主托管）与 `OWNERSHIP.md`。`~/.agents/skills/<name>` 是指向真源的 junction（安装位），不是独立副本或编辑入口；直接编辑会绕过仓库与哈希锁，在真实目录上改还会造成各机分叉。
+
+| 类型 | 真身 / 快照位置 | 安装位 | 怎么改 |
+| --- | --- | --- | --- |
+| 仓库托管 skill | `D:/skill-studio/cindy-skills/skills/<name>/` | 各机 `~/.agents/skills/<name>` 指向仓库真身的 junction | 在仓库工作副本 `skills/<name>/` 新建或编辑，更新锁并提交推送 |
+| 项目自有 skill | 真身在各自项目仓（如 `writing-skills` 真身 `{{WORKSPACE}}/skills/writing-skills/`）；分发快照在 `D:/skill-studio/cindy-skills/external/<name>/` | 主电脑指向项目真身，其他电脑指向 `external/<name>/` 快照 | 回对应项目走工单／分支改真身，合并后刷新 `external/<name>/` 快照并更新锁；不在 `external/` 改真身 |
+
+新建或修改后的发布／校验流程（在 `D:/skill-studio/cindy-skills` 工作副本执行）：
+
+```bash
+# 1) 改真源：仓库托管改 skills/<name>/；项目自有在项目仓改并合并，然后刷新 external/<name>/ 快照
+# 2) 更新内容哈希锁 manifest/lock.json（工作树有无关未提交改动时不要全量重算，只改目标条目或先隔离）
+python tools/update_lock.py
+# 3) 提交并推送
+git add -A && git commit -m "<说明>" && git push
+# 4) 同步安装位（其他电脑或链接缺失时；旧真实目录用 --migrate-real-dirs 备份后迁移）
+python tools/sync.py
+# 5) 校验真源、快照、安装位与锁一致，必须退出 0
+python tools/verify.py
+```
+
+- 新 skill 或改名还要在 `ownership.json` 登记归属，并在 `{{WORKSPACE}}/.agents/skills/skill-routing/installed-skills.md` 登记路由处置表、跑 `check_routing.py`。
+- 跨机首次接入、每日 04:00 的 `sync.py` + `verify.py` 计划任务、A-AAA 每日 02:00 自迭代的 `aaa_publish.py` 分支发布与主电脑审阅合并流程，见 `D:/skill-studio/cindy-skills/docs/access.md`。
+- 仓库 `README.md` 写有目录结构、`sync.py` 对脏工作树与旧真实目录的处理和内容边界；改全局 skill 前先读它。
 
 ## What is a Skill?
 
@@ -382,6 +409,7 @@ Deploying untested skills = deploying untested code. It's a violation of quality
 - [ ] Supporting files only for tools or heavy reference
 
 **Deployment:**
+- [ ] For global skills on this machine: in `D:/skill-studio/cindy-skills`, update `manifest/lock.json`, commit and push, then run `tools/verify.py` (see 真源、发布与同步（本机）)
 - [ ] Commit skill to git and push to your fork (if configured)
 - [ ] Consider contributing back via PR (if broadly useful)
 

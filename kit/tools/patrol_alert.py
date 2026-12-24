@@ -16,11 +16,15 @@
 契约：
 
 - `check` 只读：不建文件、不建目录、不改台账。按 key + fingerprint + 时间给出
-  `decision: notify` 或 `decision: silence` 与 `next_allowed_at`。
+  `decision: notify` 或 `decision: silence`、`next_allowed_at` 与 `stored_fingerprint`
+  （该 canonical key 上次已通知的 fingerprint，无记录为 `null`）。
   首次出现 key、fingerprint 变化、或同一指纹超过冷却窗口 -> `notify`；
   同一 key 同一 fingerprint 且仍在冷却窗口内 -> `silence`。
+- `wait:<session_id>` 是 `session:<session_id>` 的已知别名：check / record 输出与写入
+   canonical `session:<session_id>`；读取时同对象两别名并存按较新 `last_notified_at`
+  合并（同时间优先 canonical 原键）。
 - `record` 在通知成功后调用：原子写入（同目录临时文件 + `os.replace`），
-  记录该 key 的 fingerprint 与 last_notified_at。
+  记录该 canonical key 的 fingerprint 与 last_notified_at，并清理同对象别名重复项。
 - 冷却窗口默认 6 小时，常量 `DEFAULT_COOLDOWN_HOURS` 只在本文件一处维护；
   `--cooldown-hours` 可覆盖。`--now` 支持 ISO 时间，用于回放与测试。
 - 默认状态文件 `{{WORKSPACE}}/.data/patrol-alerts.json`（`--state-file` 可覆盖）。
@@ -46,6 +50,9 @@ ROOT = TOOLS.parent
 # 默认冷却窗口的唯一来源：文档只写「默认 6 小时」，改数就改这里。
 DEFAULT_COOLDOWN_HOURS = 6.0
 STATE_VERSION = 1
+
+# 已知告警 key 别名：wait:<session_id> 只是 session:<session_id> 的旧写法。
+KEY_ALIASES = (("wait:", "session:"),)
 
 EXIT_OK = 0
 EXIT_ARG = 1
@@ -115,8 +122,44 @@ def parse_cooldown(raw) -> float:
     return hours
 
 
+def canonical_key(key: str) -> str:
+    """把已知别名（wait:<session_id>）归一为 canonical key（session:<session_id>）。"""
+    text = (key or "").strip()
+    for alias, canonical in KEY_ALIASES:
+        if text.startswith(alias) and len(text) > len(alias):
+            return canonical + text[len(alias):]
+    return text
+
+
+def _prefer_entry(candidate_key: str, candidate_entry: dict,
+                  current_key: str, current_entry: dict) -> bool:
+    """同对象两条记录里选哪条：较新 last_notified_at 优先，同时间优先 canonical 原键。"""
+    candidate_time = parse_now(candidate_entry["last_notified_at"])
+    current_time = parse_now(current_entry["last_notified_at"])
+    if candidate_time != current_time:
+        return candidate_time > current_time
+    candidate_is_canonical = candidate_key == canonical_key(candidate_key)
+    current_is_canonical = current_key == canonical_key(current_key)
+    return candidate_is_canonical and not current_is_canonical
+
+
+def _find_entry(alerts: dict, canonical: str):
+    """在 alerts 里找同一 canonical 对象的记录（兼容未归一的两别名并存）。"""
+    best_key, best_entry = None, None
+    for raw_key, entry in alerts.items():
+        if canonical_key(raw_key) != canonical:
+            continue
+        if best_entry is None or _prefer_entry(raw_key, entry, best_key, best_entry):
+            best_key, best_entry = raw_key, entry
+    return best_entry
+
+
 def load_state(path: Path, *, must_exist: bool = False) -> dict:
-    """读状态文件。不存在时返回空账本（check 不建文件）；损坏时抛 StateError。"""
+    """读状态文件。不存在时返回空账本（check 不建文件）；损坏时抛 StateError。
+
+    读入校验后按 canonical key 合并同一对象的别名记录（较新优先、同时间优先
+    canonical 原键）；合并只在内存完成，不改状态文件。
+    """
     if not path.exists():
         if must_exist and path.is_dir():
             raise StateError(path, "状态文件路径是目录")
@@ -144,7 +187,18 @@ def load_state(path: Path, *, must_exist: bool = False) -> dict:
         except ArgError as exc:
             raise StateError(path, f"状态文件损坏：key {key!r} 的 last_notified_at 无效（{exc}）") from exc
         cleaned[str(key)] = dict(entry)
-    return {"version": data.get("version", STATE_VERSION), "alerts": cleaned}
+    merged = {}
+    sources = {}
+    for raw_key, entry in cleaned.items():
+        canonical = canonical_key(raw_key)
+        if canonical not in merged:
+            merged[canonical] = dict(entry)
+            sources[canonical] = raw_key
+            continue
+        if _prefer_entry(raw_key, entry, sources[canonical], merged[canonical]):
+            merged[canonical] = dict(entry)
+            sources[canonical] = raw_key
+    return {"version": data.get("version", STATE_VERSION), "alerts": merged}
 
 
 def atomic_write_state(path: Path, state: dict) -> None:
@@ -178,13 +232,16 @@ def decide(state: dict, key: str, fingerprint: str, now: datetime,
            cooldown_hours: float) -> dict:
     """按 key + fingerprint + 时间给出判定；不修改 state。"""
     cooldown = timedelta(hours=cooldown_hours)
-    entry = state["alerts"].get(key)
+    canonical = canonical_key(key)
+    entry = _find_entry(state["alerts"], canonical)
+    stored_fingerprint = entry["fingerprint"] if entry is not None else None
     if entry is None:
         return {
             "decision": "notify",
             "reason": "first_seen",
-            "key": key,
+            "key": canonical,
             "fingerprint": fingerprint,
+            "stored_fingerprint": stored_fingerprint,
             "cooldown_hours": cooldown_hours,
             "last_notified_at": None,
             "next_allowed_at": (now + cooldown).isoformat(),
@@ -194,8 +251,9 @@ def decide(state: dict, key: str, fingerprint: str, now: datetime,
         return {
             "decision": "notify",
             "reason": "fingerprint_changed",
-            "key": key,
+            "key": canonical,
             "fingerprint": fingerprint,
+            "stored_fingerprint": stored_fingerprint,
             "cooldown_hours": cooldown_hours,
             "last_notified_at": last.isoformat(),
             "next_allowed_at": (now + cooldown).isoformat(),
@@ -205,8 +263,9 @@ def decide(state: dict, key: str, fingerprint: str, now: datetime,
         return {
             "decision": "notify",
             "reason": "cooldown_expired",
-            "key": key,
+            "key": canonical,
             "fingerprint": fingerprint,
+            "stored_fingerprint": stored_fingerprint,
             "cooldown_hours": cooldown_hours,
             "last_notified_at": last.isoformat(),
             "next_allowed_at": (now + cooldown).isoformat(),
@@ -214,8 +273,9 @@ def decide(state: dict, key: str, fingerprint: str, now: datetime,
     return {
         "decision": "silence",
         "reason": "cooldown_active",
-        "key": key,
+        "key": canonical,
         "fingerprint": fingerprint,
+        "stored_fingerprint": stored_fingerprint,
         "cooldown_hours": cooldown_hours,
         "last_notified_at": last.isoformat(),
         "next_allowed_at": allowed_at.isoformat(),
@@ -227,6 +287,7 @@ def render_text(result: dict) -> str:
         f"decision: {result['decision']}",
         f"reason: {result['reason']}",
         f"key: {result['key']}",
+        f"stored_fingerprint: {result.get('stored_fingerprint') or '无'}",
     ]
     if result["decision"] == "silence":
         lines.append(f"下一次允许提醒: {result['next_allowed_at']}")
@@ -289,16 +350,20 @@ def run(args) -> int:
         return EXIT_OK
 
     if args.command == "record":
+        canonical = canonical_key(key)
         state = load_state(path, must_exist=True)
         state["version"] = STATE_VERSION
-        state["alerts"][key] = {
+        for existing_key in list(state["alerts"]):
+            if existing_key != canonical and canonical_key(existing_key) == canonical:
+                del state["alerts"][existing_key]
+        state["alerts"][canonical] = {
             "fingerprint": fingerprint,
             "last_notified_at": now.isoformat(),
         }
         atomic_write_state(path, state)
         result = {
             "recorded": True,
-            "key": key,
+            "key": canonical,
             "fingerprint": fingerprint,
             "last_notified_at": now.isoformat(),
             "state_file": str(path),
@@ -306,7 +371,7 @@ def run(args) -> int:
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
-            print(f"recorded: {key}（{fingerprint}）at {now.isoformat()}")
+            print(f"recorded: {canonical}（{fingerprint}）at {now.isoformat()}")
         return EXIT_OK
 
     raise ArgError(f"未知子命令：{args.command}")

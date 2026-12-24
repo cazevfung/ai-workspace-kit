@@ -1,5 +1,47 @@
 # 更新记录
 
+## 0.9.0（2026-12-25）
+
+2026-12-25 发布。**这一版把套件从 0.8.0 同步到 `D:/AI工作区` 当前 master（`c6c487b`，R-062 已收尾，含连续增量 R-053~R-062），带来跨午夜次日截止时间按最近一次 HH:MM 解析、无人值守告警 canonical key 与 `stored_fingerprint`、`idle_watch` 收尾语义问句判定、主持直发派发包落盘只读审计 `host_dispatch_audit.py`、交付核验目录落点预期文件名与自定名回执登记、已装 skill 受控登记 helper `register_installed_skill.py`，以及 `video-jerky-repair` / `writing-skills` / `skill-routing` 技能更新；同步逐件对齐 `KEEP_AS_IS`，保住套件独有适配。**
+
+同步只读原工作区，不碰它的任何字节；跑完后自动脱敏，再逐件核对套件独有文件，最后在仓库检出与源码包两种口径下跑全量测试与安装核验。
+
+### 同步了什么
+
+在套件根跑 `python maintainer/sync_from_origin.py --origin D:/AI工作区`（退出码 0，再跑一次幂等，第二次运行后 `git status --porcelain` 不新增差异）。同步脚本打印的九项文件数：
+
+- 框架代码：`task_center` 7 个文件、`tools` 70 个（工作区 tools 源文件 85 个，减去 `KEEP_AS_IS` 中的 15 个 tools 文件）、`tests` 42 个、`examples` 2 个；
+- 文档与钩子：`docs` 15 个、`.githooks` 1 个；
+- 技能：`skills/generic` 126 个文件（22 个通用技能）、`skills/workspace` 46 个文件（工作区技能 7 个；另有 `skill-routing/installed-skills.md` 1 个文件由 `KEEP_AS_IS` 跳过覆盖，保持套件版）；
+- 设计史：`design/PRD` 20 个文件；套件自有的 `kit/PRD/` 8 份、`kit/tasks/` 起步模板 4 件与 `panel/` 没有动。
+- 同步后的自动脱敏报告命中 13 个文件；`python maintainer/redact_for_public.py --check` 退出码 0。
+
+这一版增量带来的内容：`tools/host_dispatch_audit.py`（新增）、`tools/register_installed_skill.py`（新增）与对应 `tools/test_host_dispatch_audit.py`、`tools/test_register_installed_skill.py`（新增，后者登记进 `KEEP_AS_IS` 做套件路径适配）；`tools/dispatch_ledger.py`、`tools/idle_watch.py`、`tools/patrol_alert.py`、`tools/delivery_verification.py`、`tools/test_dispatch_ledger.py`、`tools/test_idle_watch.py`、`tools/test_patrol_alert.py`、`tools/test_verify_delivery.py` 更新；`docs/delivery-verification.md`、`docs/跨机执行.md`、`docs/无人值守派单.md`、`design/AGENTS.md.origin` 更新；`skills/generic/video-jerky-repair/SKILL.md`、`skills/generic/writing-skills/SKILL.md`、`skills/workspace/skill-routing/SKILL.md`、`skills/workspace/skill-routing/installed-skills.md` 更新。对应机制包括：跨午夜次日截止取派发后最近一次 HH:MM 并只推荐完整可解析写法（R-053）；`wait:<session_id>` 归一为 canonical `session:<session_id>`、`ticket:` / `dispatch-pack:` / `session:` 三类 key 与 `stored_fingerprint`（R-054）；`idle_watch` 问句只看收尾语义（R-055）；`host_dispatch_audit.py` 审计主持直发无派发包、排除机制提醒/确认（R-057）、调度来源（R-058）、看护提醒/催办（R-059）与按 `attempts.session_id` 排除工单执行会话（R-062，`--task-db`）；交付核验目录落点预期文件名、自定名回执登记与目录存在不算通过（R-060）；已装 skill 登记行受控路径与 `register_installed_skill.py`（R-061）。
+
+### KEEP_AS_IS 怎么收口
+
+`KEEP_AS_IS` 共 23 条（本版新增 `kit/tools/test_register_installed_skill.py` 与 `skills/workspace/skill-routing/installed-skills.md`）。用 `git -C D:/AI工作区 diff --stat 4758970..c6c487b -- ...` 逐件核对：原有 21 条里只有四份有改动，已分别手工合并并保住套件适配；其余 17 条在 R-053~R-062 没有改动，保持套件版不动：
+
+- `kit/tools/delivery_verification.py`：合入 R-060 的目录落点上下文、预期文件名解析、自定文件名与回执登记、`render_injection` 目录提示与 `verify_local_dir` 空清单文案；新增 f-string 的命令提示继续走 `WORKSPACE_HINT` 常量输出 `{{WORKSPACE}}`，非 f-string 文案保留原占位符写法。
+- `kit/tools/test_verify_delivery.py`：合入上游新增的文本预期文件名目录检测与边界用例（+58 行）；测试夹具路径保持 `D:/ws`、`D:/home/demo` 这类公开绝对路径与 `{{WORKSPACE}}/tools/` 命令占位符，断言未删。
+- `kit/tools/test_dispatch_ledger.py`：合入上游新增的目录预期文件 pending/overdue/OK/mismatch 与自定名回执用例、真实包无 `NOT_A_FILE` 断言、跨午夜次日截止用例、alert canonical key/pipeline fingerprint 用例、warm v11 时间断言（+234 行）；夹具路径保持公开绝对路径，断言未删。
+- `kit/docs/无人值守派单.md`：合入 §12 / §13 的 canonical key、`stored_fingerprint`、dispatch-pack 直接抄 `alert.key/fingerprint`、`idle_watch` 收尾语义、目录落点预期文件名、次日截止最近一次 HH:MM、§13 主持直发派发包落盘审计与调度/看护/执行会话排除口径；保留 AWK-127 的 `awaiting_review` 派执行闸门、§3/§4 判据与 §11 变更记录行，命令路径保持 `{{WORKSPACE}}`。
+- 新增 `kit/tools/test_register_installed_skill.py`：套件源码仓库里项目内技能放在仓库根 `skills/workspace/skill-routing`，装出来的工作区才在 `.agents/skills/skill-routing`；测试按两处布局解析路径，并只在所列已装根目录确实存在时才传给 `check_routing.py`。
+- 新增 `skills/workspace/skill-routing/installed-skills.md`：套件多一个工作区技能 `bootstrap-workspace`（原工作区没有），在处置表登记一行并写明用「明确不接 + 宿主接入面」，否则装出来的工作区跑 `check_routing.py` 会报 `undispositioned-skill`。
+- 其余原有保留项 `kit/tools/auto_merge.py`、`work_gate.py`、`next_action.py`、`kit/task_center/__main__.py`、`core.py`、`kit/docs/closing.md`、`kit/docs/protocol.md`、`kit/tools/test_eol_check.py`、`test_work_gate.py`、`test_auto_merge.py`、`test_auto_merge_gates.py`、`test_auto_merge_zones.py`、`test_next_action.py`、`test_start_ticket.py`、`test_brief_gate.py`、`kit/tests/test_merge.py`、`test_revise_semantics.py` 保持套件版；`install.py` 的 `copy_tree` 跳过 `.data` / `.worktrees` / `.git` 的适配未动，`ls kit/tasks` 仍是四件起步模板。
+
+### 用例数与闸门
+
+**本机仓库（git 检出）**：`python tools/run_tests.py` 汇总 `tests/ 455 OK；tools/ 1084 OK | 合计 1539 项`，末行 `结果：全部通过`；5 条 skip（`test_brief_gate` 1 条、`test_close_gate` 1 条、`test_dispatch_ledger` 2 条真实历史派发包目录前提不成立、`test_doc_gate` 1 条）。`python verify/verify_install.py` 24/24 项全部 PASS。`python maintainer/redact_for_public.py --check` 退出码 0。
+
+**源码包（非 git 目录）**：把 `dist/ai-workspace-kit-0.9.0-source.zip` 解到非 git 临时目录跑同一条命令，汇总 `tests/ 455 OK；tools/ 1084 OK | 合计 1539 项`，末行 `结果：全部通过`；12 条 skip（`test_eol_check` 4 条、`test_doc_gate` 2 条、`test_auto_merge_zones` 1 条、`test_work_gate` 1 条、`test_close_gate` 1 条、`test_brief_gate` 1 条、`test_dispatch_ledger` 2 条，均为非 git 工作树前提不成立、真实历史派发包目录或 dogfood 简报不在包内；补法是在该目录 `git init` 并提交一次，或补回对应 `.data` 历史派发包 / `.data/untracked` 简报），没有删断言或迁就环境。
+
+### 发布件
+
+- `VERSION` 与 `plugin/draft/ghost.json` 的 `version` 都改为 `0.9.0`；`CHANGELOG.md`、`README.md` 与 `README.en.md` 同步更新到 0.9.0 的版本、用例数与新增能力。
+- `dist/` 只剩 `ai-workspace-kit-0.9.0.cindy`（`python tools/pack_plugin.py` 打出，包内 `ghost.json` 的 `version` 为 `0.9.0`，旧 `ai-workspace-kit-0.8.0.cindy` 已删除）与 `ai-workspace-kit-0.9.0-source.zip`（`git archive --format=zip --prefix=ai-workspace-kit-0.9.0/ HEAD` 生成，正式发布时协调会话从 `v0.9.0` tag 的树重生成）。
+- `v0.5.0` / `v0.5.1` / `v0.5.2` / `v0.6.0` / `v0.7.0` / `v0.7.1` / `v0.7.2` / `v0.8.0` 已发 tag 与 Release 都没动；本单只交 `ticket/AWK-133` 分支，不 push、不合并 master、不打 `v0.9.0` tag、不建 GitHub Release（由协调会话在独立验收通过后做）。
+
 ## 0.8.0（2026-12-23）
 
 2026-12-23 发布。**这一版把套件从 0.7.2 同步到 `D:/AI工作区` 当前 master（`4758970`，R-052 已收尾，含连续增量 R-035~R-052），带来中心库 schema 18、项目归档、跨机工单、判据反处方闸门、上下文包 / 任务编排表 / 主持直发派发包、交付核验与台账、无人值守告警去重冷却，以及新版 `video-jerky-repair` 技能；同步逐件对齐 `KEEP_AS_IS`，保住套件独有适配。**

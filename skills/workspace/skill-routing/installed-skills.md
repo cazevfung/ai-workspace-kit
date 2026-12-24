@@ -25,6 +25,7 @@
 | pdsa-workflow | 本仓库 | 接入 | N21 | 偏差归类与暂停/返工的判断依据 |
 | ticket-dispatch | 本仓库 | 接入 | N11 N13 N17 N18 | 领取、绑定、提交、验收的调用顺序与报错码 |
 | shared-resource-identity | 本仓库 | 接入 | N30 | 共用可变资源的身份与占用：四类资源的身份读法、采集前后各一次、变了的作废判定、占用登记与归还清单 |
+| bootstrap-workspace | 本仓库 | 明确不接 | 宿主接入面：装完把工作区加成宿主项目、开协调会话、发出第一条指令与派单调用计划 | 宿主开机与派单调用引导，不是工作区 31 个判断节点之一 |
 | project-routing | 本机通用 | 接入 | N01 | 项目归属与「该不该问人」 |
 | handoff-to-workspace | 本机通用 | 接入 | N01 | 用户点名「找 AI 工作区」「交给工作区」时的直接入口：只管「要不要交给工作区」，`project-routing` 管「这次属于哪个项目」 |
 | planning-and-task-breakdown | 本机通用 | 接入 | N08 | 任务依赖与顺序 |
@@ -133,8 +134,11 @@
 | video-subtitle-srt | 本机通用 | 明确不接 | 视频后期项目面：字幕转写、断句、时间轴重对与压字幕 | 字幕处理，不是本工作区判断节点 |
 | lan-file-drop | 本机通用 | 明确不接 | 工具环境面：本机局域网临时传文件与固定收件目录（LocalSend CLI 与 `{{WORKSPACE}}\.data\inbox`） | 文件收发工具，不参与本工作区 31 个判断节点与工单流程 |
 | heartopia-video-data | 本机通用 | 明确不接 | 心动小镇运营数据查询面：抖音/快手/小红书视频与作品（PGC/UGC）数据来源、导出窗口与「最新」口径 | 业务数据查询，不是本工作区判断节点 |
+| heartopia-yanyun-community-weekly | 本机通用 | 明确不接 | 心动小镇社区周报面：研运周会-社区周报更新、重点官号内容与效果 | 业务周报维护，不是本工作区判断节点 |
 
 ## 维护规则
 
 新增一个已装 skill 后，**本表加一行**，否则 `scripts/check_routing.py` 会以「已装未处置」非零退出。
 把某个 `明确不接` 改成 `接入` 时，同时更新 `nodes.md` 的归口——两处不一致时以 `nodes.md` 为准，本表只负责「有没有被处置」。
+
+本表属于 `{{WORKSPACE}}` 仓库，**新增或修改登记行必须走 ai-workspace 工单与 `work_gate`**：在 `.worktrees/<工单号>` 的工单分支里用 `python tools/register_installed_skill.py` 校验并写入（可先 `--dry-run`，修改已有行用 `--update`），不要在主检出直接改或留未提交登记行。用户任务或其他会话需要登记新装 skill 时，把 skill 名与归属说明交给技能巡检 / 机制巡检开单代办；登记 helper 不自动提交、不自动开单、不替代 `work_gate`，也不改 `~/.agents/skills` 安装位。
