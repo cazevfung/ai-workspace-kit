@@ -8,7 +8,7 @@
 
 [The problem](#the-problem-it-solves) · [What it is](#what-it-is) · [Context boundaries](#context-boundaries) · [Life of a ticket](#the-life-of-one-ticket) · [Gates](#gates-and-decision-points) · [Known limitations](#known-limitations) · [Install](#install) · [Demo](#verification-and-demo)
 
-The workflow has run dozens of tickets in a real project; stripped of project-specific content, it is packaged here at version 0.9.0. It needs Python 3.10+ and an agent host that reads `AGENTS.md`. Dispatch inside Cindy is measured (`create_project` / `send_to_session`); hosts such as Claude Code and Codex are only covered at the "files, scripts and cron" layer — dispatch there follows the manual plan under "Two kinds of host" below. The kit has not run the full loop on those hosts, so this README does not claim "supported".
+The workflow has run dozens of tickets in a real project; stripped of project-specific content, it is packaged here at version 0.9.1. It needs Python 3.10+ and an agent host that reads `AGENTS.md`. Dispatch inside Cindy is measured (`create_project` / `send_to_session`); hosts such as Claude Code and Codex are only covered at the "files, scripts and cron" layer — dispatch there follows the manual plan under "Two kinds of host" below. The kit has not run the full loop on those hosts, so this README does not claim "supported".
 
 ---
 
@@ -41,7 +41,7 @@ A ticket is dispatched to its project's workspace and picked up by a newly opene
 
 An executor can start a ticket with one command: `python tools/start_ticket.py --ticket <id> --session-id <self-reported>` checks the ticket, binds the session, creates or reuses the worktree, and prints the criteria, the original `prd_refs` entries, the receipt command and the return-question hint; with `--brief <brief.md>` it validates the brief first and prints its path plus sections 1 and 5. `dispatch_payload.py` assembles those PRD reference entries automatically (table definition rows or headings only), and with `--brief` injects the brief path and the originals of sections 1, 4 and 5 into the dispatch payload; schema 18 stores `prd_refs` on `tickets.prd_refs` (`create_ticket` / `revise_ticket` accept them optionally, `get_ticket` returns them).
 
-Dispatch and ticket start can also carry a context pack (`docs/context-pack-template.md`, `context_pack.py`), a task orchestration table (`docs/orchestration-template.md`, `orchestration.py`) or a single-task serial declaration; direct host dispatch without a ticket goes through `host_dispatch_payload.py`, which validates the scene, context pack, orchestration and delivery-verification blocks and writes the dispatch package. Delivery checks use `verify_delivery.py` / `delivery_verification.py` for local paths, HTTP, multi-file host landing directories and local paths with spaces; `dispatch_ledger.py` / `check_dispatch_packs.py` read historical ledgers, `record_dispatch_receipt.py` registers remote manual receipts, and `patrol_alert.py` deduplicates and cools down unattended alerts. `remote_ticket.py` binds and lists cross-machine work by `deviceId::sessionId`; `archive_project` archives a project while keeping history and refusing new tickets or claims; `create_ticket` / `revise_ticket` criteria pass the anti-prescription gate `CRITERIA_PRESCRIPTIVE`.
+Dispatch and ticket start can also carry a context pack (`docs/context-pack-template.md`, `context_pack.py`), a task orchestration table (`docs/orchestration-template.md`, `orchestration.py`) or a single-task serial declaration; direct host dispatch without a ticket goes through `host_dispatch_payload.py`, which validates the scene, context pack, orchestration and delivery-verification blocks and writes the dispatch package. Delivery checks use `verify_delivery.py` / `delivery_verification.py` for local paths, HTTP, multi-file host landing directories and local paths with spaces; `dispatch_ledger.py` / `check_dispatch_packs.py` read historical ledgers, `record_dispatch_receipt.py` registers remote manual receipts, and `patrol_alert.py` deduplicates and cools down unattended alerts. `remote_ticket.py` binds and lists cross-machine work by `deviceId::sessionId`; `archive_project` archives a project while keeping history and refusing new tickets or claims; `create_ticket` / `revise_ticket` criteria pass the anti-prescription gate `CRITERIA_PRESCRIPTIVE`. The host-dispatch audit `host_dispatch_audit.py` only covers remote targets (`deviceId::sessionId` or an explicit `device`); local review / rework / replies and local reminders / confirmations / start plans are not violations. The unattended guide and `AGENTS.md` forbid Windows `>nul` / `2>nul` (any case) under Git Bash; discard output with `>/dev/null` / `2>/dev/null` (PowerShell: `| Out-Null`), and never delete a root `NUL` / `nul` or hide it in `.gitignore` — archive it per the rules with a MANIFEST.
 
 ### Keeping it moving
 
@@ -213,7 +213,7 @@ After installing, run three commands:
 ```bash
 cd ~/ai-workspace
 python tools/work_gate.py --list     # the first command of any round
-python tools/run_tests.py            # should pass: tests/ 455 + tools/ 1084 = 1539, 0 failures
+python tools/run_tests.py            # should pass: tests/ 455 + tools/ 1086 = 1541, 0 failures
 python tools/doc_gate.py --all       # should exit 0
 ```
 
@@ -222,7 +222,7 @@ a release extracts into a directory that is **not a git work tree**. Running `py
 there reports 12 skips (`test_eol_check` 4, `test_doc_gate` 2, `test_auto_merge_zones` 1, `test_work_gate` 1,
 `test_close_gate` 1, `test_brief_gate` 1, `test_dispatch_ledger` 2), because the directory is not a git work tree, the staging-area
 precondition does not hold, or the upstream dogfood brief / real historical ledger is not shipped; each skips and says why. A skip is not a failure: the summary line still reads "all passed".
-To run all 1539 with nothing skipped, run `git init` in that directory, make one commit, then run the same command.
+To run all 1541 with nothing skipped, run `git init` in that directory, make one commit, then run the same command.
 
 Then connect the workspace to the host and a business repository:
 
@@ -273,13 +273,13 @@ The order is `create_ticket -> claim_ticket -> open_session -> bind_session -> s
 
 **Run `add_project.py` before anything else.** Every business repository has to be connected first: `python tools/add_project.py D:/my-project` writes `<repo>/.agents/ticket-config.json` (`test_cmd` / `target_branch` / `test_timeout`) and points that repository's `core.hooksPath` at the kit's `.githooks`. `tools/auto_merge.py` resolves the test command in three layers — the entry for that `project_id` in `tools/merge-projects.json` first, then the target repository's own `.agents/ticket-config.json` (the one `add_project.py` writes), then the default `python tools/run_tests.py`. Skipping the step therefore never passes silently: the default layer runs this workspace's entry point, and when the repository has no such script the merge stops with `NO_TEST_COMMAND` ("this project has no test command configured"), not with a green suite. A project whose test entry differs from the default (HarmonyOS runs `node tests/*.test.mjs`, cutout-lab runs `pytest tests`) must be registered; "no tests ran" looking like "tests passed" is the thing this step prevents.
 
-The test count is whatever `run_tests.py` reports in its summary line and changes between tags; the current kit installs 1539 (`tests/` 455, `tools/` 1084) into an isolated user-level directory (`--agents-home`). That number was measured on an installed copy, not only in the source tree:
+The test count is whatever `run_tests.py` reports in its summary line and changes between tags; the current kit installs 1541 (`tests/` 455, `tools/` 1086) into an isolated user-level directory (`--agents-home`). That number was measured on an installed copy, not only in the source tree:
 
 ```bash
 # temporary workspace + isolated user-level directory; leaves your own ~/.agents alone
 DRILL=/tmp/awk104-drill
 python install.py --workspace "$DRILL/ws" --agents-home "$DRILL/home/.agents" --allow-user-config
-cd "$DRILL/ws" && python tools/run_tests.py      # last line must read 结果：全部通过, 1539 tests
+cd "$DRILL/ws" && python tools/run_tests.py      # last line must read 结果：全部通过, 1541 tests
 python verify/verify_receipt.py --workspace .    # verify/ ships with the workspace after install
 ```
 
@@ -331,7 +331,7 @@ ai-workspace/
 └── .githooks/             # commit hooks
 ```
 
-The skills are also installed to `~/.agents/skills`, so an agent can read them in any project; `v0.9.0` installs 29:
+The skills are also installed to `~/.agents/skills`, so an agent can read them in any project; `v0.9.1` installs 29:
 
 - **Workspace skills (7):** `prd-authoring`, `pdsa-workflow`, `ticket-dispatch`, `plan-gate`, `skill-routing`, `shared-resource-identity`, `bootstrap-workspace`
 - **General skills (22):** `brainstorming`, `writing-plans`, `executing-plans`, `test-driven-development`, `systematic-debugging`, `verification-before-completion`, `code-review-and-quality`, `requesting-code-review`, `receiving-code-review`, `merge-latest-branches`, `writing-skills`, `shuo-ren-hua`, `dispatching-parallel-agents`, `subagent-driven-development`, `resumable-implementation-contracts`, `using-git-worktrees`, `doubt-driven-development`, `planning-and-task-breakdown`, `project-routing`, `handoff-to-workspace`, `ui-design`, `video-jerky-repair`

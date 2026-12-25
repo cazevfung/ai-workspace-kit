@@ -135,6 +135,7 @@
 | lan-file-drop | 本机通用 | 明确不接 | 工具环境面：本机局域网临时传文件与固定收件目录（LocalSend CLI 与 `{{WORKSPACE}}\.data\inbox`） | 文件收发工具，不参与本工作区 31 个判断节点与工单流程 |
 | heartopia-video-data | 本机通用 | 明确不接 | 心动小镇运营数据查询面：抖音/快手/小红书视频与作品（PGC/UGC）数据来源、导出窗口与「最新」口径 | 业务数据查询，不是本工作区判断节点 |
 | heartopia-yanyun-community-weekly | 本机通用 | 明确不接 | 心动小镇社区周报面：研运周会-社区周报更新、重点官号内容与效果 | 业务周报维护，不是本工作区判断节点 |
+| video-caption-edit-jianying | 本机通用 | 明确不接 | 视频创作项目面：剪映草稿、口播精剪、开场片/PV 创作向剪辑 | 31 个判断节点里没有剪映草稿与创作向剪辑的归口；与 video-post-ops（非创作后期）、video-subtitle-srt（字幕）、video-jerky-repair（卡顿修复）相邻分工，不参与工作区 31 个判断节点 |
 
 ## 维护规则
 

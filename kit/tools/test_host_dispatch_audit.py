@@ -375,15 +375,15 @@ class HostDispatchAuditTest(unittest.TestCase):
     def test_structured_receipts_and_short_acks_ignored(self):
         call_ms = NOW_MS - 5 * 60 * 1000
         self.fx.add_call("m1", call_ms, {
-            "target_session_id": "26bd9856-c709-45c4-b06d-5c6941131649",
+            "target_session_id": TARGET_REMOTE,
             "message": "AW-254 / 状态 awaiting_review / 提交 a939dee273d029869cb2e3f37e3f4932d8749d8c",
         })
         self.fx.add_call("m2", call_ms + 1000, {
-            "target_session_id": "26bd9856-c709-45c4-b06d-5c6941131649",
+            "target_session_id": TARGET_REMOTE,
             "message": "AW-254 / 结论 accept / review id 6ca8611e / 状态 done。",
         })
         self.fx.add_call("m3", call_ms + 2000, {
-            "target_session_id": "83c6c0c6-a659-4222-8149-9c3d7d6fefc7",
+            "target_session_id": TARGET_OTHER,
             "receipt_status": "blocked",
             "message": "CH-242 受阻已转 blocked：设备离线，需人工重启 hdc。",
         })
@@ -404,17 +404,17 @@ class HostDispatchAuditTest(unittest.TestCase):
     def test_real_notice_samples_ignored_as_non_task_messages(self):
         call_ms = NOW_MS - 5 * 60 * 1000
         self.fx.add_call("m1", call_ms, {
-            "target_session_id": HOST_SESSION,
+            "target_session_id": TARGET_REMOTE,
             "message": REAL_MECHANISM_REMINDER,
         }, session_id="other-host-session")
         self.fx.add_session("26bd9856-c709-45c4-b06d-5c6941131649", title="机制调优巡检")
         self.fx.add_call("m2", call_ms + 1000, {
-            "target_session_id": HOST_SESSION,
+            "target_session_id": TARGET_REMOTE,
             "message": REAL_CONFIRM_REPLY,
         }, session_id="26bd9856-c709-45c4-b06d-5c6941131649")
         self.fx.add_session("b0d6efce-9d5d-4da2-ab03-59340dd538b1", title="值守会话")
         self.fx.add_call("m3", call_ms + 2000, {
-            "target_session_id": HOST_SESSION,
+            "target_session_id": TARGET_REMOTE,
             "message": REAL_AUDIT_REMINDER,
         }, session_id="b0d6efce-9d5d-4da2-ab03-59340dd538b1")
         code, out, err = run_cli(self.base_args("--json"))
@@ -454,7 +454,7 @@ class HostDispatchAuditTest(unittest.TestCase):
         ]
         for index, text in enumerate(notices):
             self.fx.add_call(f"n{index}", call_ms + index * 1000, {
-                "target_session_id": HOST_SESSION, "message": text,
+                "target_session_id": TARGET_REMOTE, "message": text,
             })
         # 任务正文即便提到机制提醒字样，也要保留为候选。
         self.fx.add_call("t1", call_ms + 9000, {
@@ -471,6 +471,7 @@ class HostDispatchAuditTest(unittest.TestCase):
     def test_ticket_dispatch_message_ignored(self):
         call_ms = NOW_MS - 5 * 60 * 1000
         self.fx.add_call("m1", call_ms, {
+            "target_session_id": TARGET_REMOTE,
             "project_path": WORKDIR,
             "title": "AW-999 测试执行",
             "message": "工单：AW-999（project_id=ai-workspace）\n协调会话 id：xxx\n开工第一步：自取 session id",
@@ -525,6 +526,82 @@ class HostDispatchAuditTest(unittest.TestCase):
         item = data["violations"][0]
         self.assertEqual(item["target_device"], "bbab76a1a8833224592ffdd06454bfde990b456f82401105cf33e5b8e30597ef")
         self.assertTrue(item["remote"])
+
+    def test_local_target_review_rework_and_start_plan_not_candidates(self):
+        call_ms = NOW_MS - 10 * 60 * 1000
+        local_a = "7bc80c3d-9d16-4e98-b743-425e3ba88fc4"
+        local_b = "70a5466e-0eef-44c0-b1f3-3133052b70a6"
+        self.fx.add_session(local_a, title="盯审并打回重做直到满意")
+        self.fx.add_session(local_b, title="深度溯源研报并撰写多方对比调研报告")
+        # 本地用户任务之间的审稿 / 返工长信（本地目标无 ::、remote=false）不计候选。
+        review_text = (
+            "审稿意见（第1轮）：整体非常扎实，结构和证据链都清楚，但第三部分对比口径"
+            "需要补充来源并重写结论。按原目标打回，请逐条修改后重新提交："
+            + "请先读上下文包并复述，按以下清单修改并交付到 uploads，完成后回执。" * 20
+        )
+        rework_text = (
+            "审稿意见第1轮已修完并重建 site/index.html：已按意见补齐对比口径与出处，"
+            "交付到上传目录并核对字节数与 sha，请复审。"
+            + "请先读上下文包并复述，按以下清单重做并交付到 uploads，完成后回执。" * 14
+        )
+        self.assertGreater(len(review_text), 600)
+        self.assertGreater(len(rework_text), 400)
+        self.fx.add_call("local-review", call_ms, {
+            "target_session_id": local_b, "message": review_text,
+        }, session_id=local_a)
+        self.fx.add_call("local-rework", call_ms + 1000, {
+            "target_session_id": local_a, "message": rework_text,
+        }, session_id=local_b)
+        # 本地目标的长任务正文、提醒、确认理解、开工方案同样不计候选。
+        self.fx.add_call("local-task", call_ms + 2000, {
+            "target_session_id": local_b, "message": LONG_TASK,
+        }, session_id=local_a)
+        self.fx.add_call("local-remind", call_ms + 3000, {
+            "target_session_id": local_b, "message": REAL_CARE_REMINDER,
+        }, session_id=local_a)
+        self.fx.add_call("local-confirm", call_ms + 4000, {
+            "target_session_id": local_b, "message": REAL_CONFIRM_REPLY,
+        }, session_id=local_a)
+        self.fx.add_call("local-plan", call_ms + 5000, {
+            "target_session_id": local_b,
+            "message": "AW-999 开工方案：" + LONG_TASK,
+        }, session_id=local_a)
+        code, out, err = run_cli(self.base_args("--json"))
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["summary"]["candidates"], 0)
+        self.assertEqual(data["summary"]["violations"], 0)
+        self.assertEqual(data["candidates"], [])
+        self.assertEqual(data["violations"], [])
+        self.assertEqual(data["compliant"], [])
+
+    def test_remote_target_still_audited_regardless_of_message_text(self):
+        call_ms = NOW_MS - 10 * 60 * 1000
+        local_sid = "70a5466e-0eef-44c0-b1f3-3133052b70a6"
+        review_text = (
+            "审稿意见（第1轮）：按原目标打回并重做，请先读上下文包并复述，"
+            "按以下清单交付到 uploads，完成后回执。"
+        )
+        self.fx.add_call("local-copy", call_ms, {
+            "target_session_id": local_sid, "message": review_text,
+        })
+        self.fx.add_call("remote-bad", call_ms + 1000, {
+            "target_session_id": TARGET_REMOTE, "message": review_text,
+        })
+        self.fx.add_call("remote-ok", call_ms + 2000, {
+            "target_session_id": TARGET_OTHER, "message": review_text,
+        })
+        self.fx.add_pack("remote-ok-pack", call_ms + 2000 - 30 * 1000,
+                         target_session_id=TARGET_OTHER)
+        code, out, err = run_cli(self.base_args("--json"))
+        self.assertEqual(code, 1, err)
+        data = json.loads(out)
+        self.assertEqual(data["summary"]["candidates"], 2)
+        self.assertEqual(data["summary"]["violations"], 1)
+        self.assertEqual(data["summary"]["compliant"], 1)
+        self.assertEqual(data["violations"][0]["target_session_id"], TARGET_REMOTE)
+        self.assertEqual(data["compliant"][0]["target_session_id"], TARGET_OTHER)
+        self.assertNotIn(local_sid, json.dumps(data["candidates"], ensure_ascii=False))
 
     def test_missing_db_is_exit_2(self):
         args = self.base_args()
@@ -602,16 +679,16 @@ class HostDispatchAuditTest(unittest.TestCase):
             "85b1fba2-6af9-413f-980d-20f0c6f01dc8",
             title="盯紧年会视频和PSD任务进度", source="desktop")
         self.fx.add_call("care-real", call_ms, {
-            "target_session_id": HOST_SESSION,
+            "target_session_id": TARGET_REMOTE,
             "message": REAL_CARE_REMINDER,
         }, session_id="85b1fba2-6af9-413f-980d-20f0c6f01dc8")
         # 合成看护 / 进度提醒 / 催办语义同样不计候选。
         self.fx.add_call("care-syn1", call_ms + 1000, {
-            "target_session_id": HOST_SESSION,
+            "target_session_id": TARGET_REMOTE,
             "message": "【进度提醒】已停滞 40 分钟，别停在当前步骤，请继续推进既有任务。",
         })
         self.fx.add_call("care-syn2", call_ms + 2000, {
-            "target_session_id": HOST_SESSION,
+            "target_session_id": TARGET_REMOTE,
             "message": "催办：还有 2 小时到截止点，不要空等，请按总结的下一步继续推进。",
         })
         code, out, err = run_cli(self.base_args("--json"))
@@ -690,11 +767,11 @@ class HostDispatchAuditTest(unittest.TestCase):
             coordinator_session_id=owner_sid)
         # 执行会话向 owner 报开工方案 / 进度 / 回执都不计候选违规。
         self.fx.add_call("exec-plan", call_ms, {
-            "target_session_id": owner_sid,
+            "target_session_id": TARGET_REMOTE,
             "message": "AW-262 开工方案：" + LONG_TASK,
         }, session_id=exec_sid)
         self.fx.add_call("exec-progress", call_ms + 1000, {
-            "target_session_id": owner_sid,
+            "target_session_id": TARGET_REMOTE,
             "message": "AW-262 进度：" + LONG_TASK,
         }, session_id=exec_sid)
         # 非执行 desktop 主持即使发相同前缀消息，也照常审计（无包违规、有包合规）。
@@ -731,7 +808,7 @@ class HostDispatchAuditTest(unittest.TestCase):
         self.fx.add_session(exec_sid, title="执行会话")
         self.fx.add_attempt("attempt-1", session_id=exec_sid)
         self.fx.add_call("exec-plan", call_ms, {
-            "target_session_id": owner_sid,
+            "target_session_id": TARGET_REMOTE,
             "message": "AW-262 开工方案：" + LONG_TASK,
         }, session_id=exec_sid)
         missing = self.root / "missing-task-center.sqlite3"
@@ -792,7 +869,7 @@ class HostDispatchAuditTest(unittest.TestCase):
         self.fx.add_session("exec-sid", title="执行会话")
         self.fx.add_attempt("attempt-1", session_id="exec-sid")
         self.fx.add_call("m1", call_ms, {
-            "target_session_id": "owner", "message": "进度：" + LONG_TASK,
+            "target_session_id": TARGET_REMOTE, "message": "进度：" + LONG_TASK,
         }, session_id="exec-sid")
         before = self.fx.task_db_path.read_bytes()
         code, out, err = run_cli(self.base_args("--json"))
