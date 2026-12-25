@@ -252,6 +252,7 @@ git -C {{WORKSPACE}}/.worktrees/ticket-core config core.hooksPath {{WORKSPACE}}/
 - 不把模拟会话的测试结果说成「真实会话已接通」。
 - 不在没有用户确认时推送。本机没有远端，合并只走 `tools/auto_merge.py`：验收通过、测试绿、无冲突才合，且只在目标分支的检出上做，合并后留一条可查询的记录。
 - **不把临时文件写进仓库根，尤其不建 `tmp/`。** 落点是 `.data/untracked/<工单号>/`：`tools/close_gate.py --check` 把仓库根任何未跟踪目录都算「工作区不干净（tmp/）」，一张单的收尾就这么被拦住（AW-161 里堆了 270 个文件）。也**不许**为了让它看不见就把 `tmp/` 加进 `.gitignore`——文件仍堆在仓库根，只是把闸门骗过去了；`.data/` 早就在 `.gitignore` 第 4 行，挪进去不需要动忽略规则。别的会话留下的取证文件不许直接删，挪进去并在清单里写清来源，例：`.data/untracked/MANIFEST-tmp-20261125.md`。
+- **Git Bash 下不写 Windows 的 `>nul` / `2>nul`（含大小写 `>NUL` / `2>NUL`）。** MSYS/Git Bash 会把 `nul` 当普通文件名写进当前目录，在仓库根生成 0 字节未跟踪 `nul`/`NUL`，挡 `close_gate.py --check` 与合并；要丢弃输出用 `>/dev/null` / `2>/dev/null`（PowerShell 用 `| Out-Null`）。发现根目录 `NUL`/`nul` **不许直接删**、也**不许把 `nul`/`NUL` 加进 `.gitignore` 掩盖**，按规范挪进 `.data/untracked/mechanism-patrol/artifacts/` 并在 MANIFEST 写清原路径/来源/处置（例：`MANIFEST-root-nul-20261225.md`）；`.data/` 已在 `.gitignore`，挪进去不需要动忽略规则。
 - 分支按工单走：`git worktree add .worktrees/<工单号> -b ticket/<工单号> master` 开工，**先合并、后清理**——验收通过、`tools/auto_merge.py` 合并成功之后，再 `git worktree remove .worktrees/<工单号>` 与 `git branch -d ticket/<工单号>`；没合就删分支 git 会拒绝（`not fully merged`），被拒不要用 `-D` 硬删。主检出永远保持在 master 上，`master` 始终可运行；`.worktrees/ticket-core/` 是 `feat/ticket-core` 的旧工作树，留作参考，不要拿它当运行基准。
 
 ## 已知未实现（别当成已具备）

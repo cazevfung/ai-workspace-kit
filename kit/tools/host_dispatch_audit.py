@@ -11,10 +11,11 @@ LF01 新阶段任务，同窗口没有对应派发包，只能靠人工翻聊天
 本工具只读扫描本机 Cindy 会话库最近 N 分钟来自 `--workdir`（默认
 `{{WORKSPACE}}`）主持/协调侧的 `send_to_session` 工具调用：
 
-- 识别为任务派发 / 返工 / 续做 / 换方向的调用（带目标远端 `deviceId::sessionId`、
-  主持直发既有会话或主持直发新建任务；过滤调度来源会话 `source='scheduler'` /
-  标题 `[Schedule]` 开头的自动通知、结构化回执、短确认 / 催办、机制提醒 /
-  确认理解等非任务消息与工单协调派单）；
+- 识别为任务派发 / 返工 / 续做 / 换方向的调用，候选范围只纳入远端目标
+  （`target_session_id` 含 `::` 的 `deviceId::sessionId`，或显式 `device` 远端新建任务）；
+  本地目标会话消息（纯 session id、无 `::`）与本地新建任务一律不作为候选或违规；
+  过滤调度来源会话 `source='scheduler'` / 标题 `[Schedule]` 开头的自动通知、结构化回执、
+  短确认 / 催办、机制提醒 / 确认理解等非任务消息与工单协调派单；
 - 检查派发包目录在派发时间附近窗口（默认派发前 30 分钟到后 5 分钟）是否存在
   `dispatch.json` + `dispatch.md`，且 `dispatch.json` 可解析并含交付核验字段；
   包记录 `target_session_id` 时必须与调用目标一致（未记录目标时按时间窗匹配）；
@@ -572,8 +573,6 @@ def scan(sessions_db=None, packs_dir=None, workdir=DEFAULT_WORKDIR,
             continue
         target_session_id = args.get("target_session_id") or None
         device = args.get("device") or None
-        project_path = args.get("project_path") or None
-        title = args.get("title") or None
         if target_session_id:
             remote = "::" in str(target_session_id)
             target_device = str(target_session_id).split("::", 1)[0] if remote else None
@@ -583,11 +582,10 @@ def scan(sessions_db=None, packs_dir=None, workdir=DEFAULT_WORKDIR,
         else:
             remote = False
             target_device = None
-            # 新建本地会话：只审主持/协调侧任务，跳过会话库里别的项目新建。
-            if project_path and not is_same_or_under(project_path, workdir):
-                continue
-            if not project_path and not title:
-                continue
+        # 主持直发审计范围限定远端目标（deviceId::sessionId 或显式 device）；
+        # 本地目标会话与本地新建任务不属于主持直发，不计候选或违规。
+        if not remote:
+            continue
         created_at = int(row["created_at"] or 0)
         if 0 < created_at < 10 ** 11:
             created_at *= 1000

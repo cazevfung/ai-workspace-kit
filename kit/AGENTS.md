@@ -163,6 +163,7 @@ TASK_CENTER_TICKET=<工单号> git commit -m "..."    # 钩子会再核对一次
 - 不把模拟会话的测试结果说成「真实会话已接通」。
 - 不在没有用户确认时推送。本机没有远端时，合并只走 `tools/auto_merge.py`：验收通过、测试绿、无冲突才合，且只在目标分支的检出上做，合并后留一条可查询的记录。
 - 分支按工单走，**先合并、后清理**；没合就删分支 git 会拒绝，被拒不要用 `-D` 硬删。
+- Git Bash 下不写 Windows 的 `>nul` / `2>nul`（含大小写 `>NUL` / `2>NUL`）：MSYS 会把 `nul` 当普通文件名写进当前目录，在仓库根生成 0 字节未跟踪 `nul`/`NUL`，挡 `close_gate.py --check` 与合并；空输出用 `>/dev/null` / `2>/dev/null`（PowerShell 用 `| Out-Null`）。发现根目录 `NUL`/`nul` 不直接删、也不加进 `.gitignore` 掩盖，按规范挪入 `.data/untracked/mechanism-patrol/artifacts/` 并写 MANIFEST 记原路径 / 来源 / 处置。
 
 ## 已知未实现（别当成已具备）
 
