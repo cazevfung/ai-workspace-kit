@@ -257,6 +257,73 @@ class VerifyDeliveryTests(unittest.TestCase):
             ['交付核验命令提示：python {{WORKSPACE}}/tools/verify_delivery.py --path "D:/ws/out/a.mp4"'],
             hint_line)
 
+    def test_remote_manual_declaration_from_real_materials_targets_and_local_marker_priority(self):
+        real = {
+            "materials-bot-thread-context": (
+                "A-AAA 远端 D:/heartopia-materials/REPORT.md 本轮记录与相关代码/测试；"
+                "gogogo（oc_57748b98a207bfe819d55f8e3bcd1876）新测试话题的 bot 回复"
+                "（提供 thread_id、各消息 message_id）；父会话回执。",
+                "协调侧读取 gogogo 新测试话题完整消息链，确认：核对 REPORT.md 更新、"
+                "回归测试全部通过输出；若有归档产物给文件路径/大小/哈希。",
+                "回报父会话说明卡在哪一步和证据；读取话题接口缺权限时报具体 scope/错误。",
+            ),
+            "materials-bot-partner-pilot": (
+                "A-AAA 本机的伙伴配置/会话与技能绑定；A-AAA 的 D:/heartopia-materials "
+                "相关文档/报告（如需）；父会话回执（伙伴 id、技能清单、只读验证证据、切换方案）。",
+                "父会话核对伙伴 id/canonical session/工作区关联/启用技能清单/记忆条目存在且有具体输出；"
+                "若涉及文件校验，要求给出文件存在、字节大小与 sha-256。",
+                "回报父会话说明卡点，不用「建好了」代替可用验证。",
+            ),
+            "materials-bot-partner-bind-check": (
+                "A-AAA 远端 D:/heartopia-materials/PARTNER_VERIFY.md（若有更新）与父会话回执",
+                "核验回执结论明确（绑定成功/未成功/走错页面），给出 A-AAA 侧存在证据；"
+                "核对不含 App Secret，未改绑定、未停旧 bot。",
+                "说明卡在哪一步并回报父会话。",
+            ),
+        }
+        for slug, (raw, method, failure) in real.items():
+            self.assertTrue(
+                delivery_verification.is_remote_manual_verification(method, raw, failure), slug)
+            target = delivery_verification.extract_absolute_target(raw) or ""
+            self.assertNotEqual("/会话与技能绑定", target, slug)
+            self.assertNotIn("本轮记录与相关代码/测试", target, slug)
+        # 显式本地收件落点 / 收件目录优先于远端 / 父会话声明，保持 local / local_dir。
+        self.assertFalse(delivery_verification.is_remote_manual_verification(
+            "父会话核对；核对本地收件文件存在、字节数与 SHA-256",
+            "A-AAA 远端 D:/heartopia-materials/REPORT.md；"
+            "母机收件落点为 `D:/out/成片.zip`",
+            "回报父会话并重传"))
+        self.assertFalse(delivery_verification.is_remote_manual_verification(
+            "父会话核对；逐一核对目录下 zip 存在、字节数与 SHA-256",
+            "A-AAA 远端说明；母机收件目录为 `D:/out/uploads/`，预期 `A.zip`",
+            "回报父会话并重传"))
+
+    def test_chinese_slash_phrase_and_path_description_are_not_local_targets(self):
+        raw = (
+            "A-AAA 本机的伙伴配置/会话与技能绑定；A-AAA 的 D:/heartopia-materials "
+            "相关文档/报告（如需）；父会话回执。"
+        )
+        self.assertEqual("D:/heartopia-materials",
+                         delivery_verification.extract_absolute_target(raw))
+        for text in ("伙伴配置/会话与技能绑定", "原群 thread 的 bot 预览/确认回复、父会话回执"):
+            self.assertIsNone(delivery_verification.extract_absolute_target(text), text)
+        raw_desc = (
+            "A-AAA 远端 D:/heartopia-materials/REPORT.md 本轮记录与相关代码/测试；"
+            "父会话回执"
+        )
+        self.assertEqual("D:/heartopia-materials/REPORT.md",
+                         delivery_verification.extract_absolute_target(raw_desc))
+        self.assertEqual("D:/heartopia-materials/REPORT.md",
+                         delivery_verification.extract_local_target(raw_desc))
+        # 反引号包裹的含空格路径与未包裹的 ASCII 空格路径保持 R-049 行为。
+        self.assertEqual("D:/out/成片 终版.mp4",
+                         delivery_verification.extract_absolute_target(
+                             "落盘 `D:/out/成片 终版.mp4`"))
+        self.assertEqual(
+            "D:/home/demo/PGC UGC看板/mcp/src/worker.js",
+            delivery_verification.extract_absolute_target(
+                "交付落点 D:/home/demo/PGC UGC看板/mcp/src/worker.js"))
+
     def test_remote_manual_verification_detection_and_boundaries(self):
         remote_raw = "`C:\\Users\\XD\\xdt`（若 C 盘空间不足则改为远端选定盘）"
         self.assertTrue(delivery_verification.is_remote_manual_verification(

@@ -516,6 +516,97 @@ class ScanPacksTest(unittest.TestCase):
         self.assertEqual("SIZE_MISMATCH", by_slug["local-size-mismatch"]["reason_code"])
         self.assertEqual("delivery_failed", findings["local-size-mismatch"]["kind"])
 
+    def test_real_materials_bot_remote_targets_are_manual_not_local_not_found(self):
+        real = {
+            "materials-bot-thread-context": (
+                "A-AAA 远端 D:/heartopia-materials/REPORT.md 本轮记录与相关代码/测试；"
+                "gogogo（oc_57748b98a207bfe819d55f8e3bcd1876）新测试话题的 bot 回复"
+                "（提供 thread_id、各消息 message_id）；父会话回执。",
+                "协调侧读取 gogogo 新测试话题完整消息链，确认：核对 REPORT.md 更新、"
+                "回归测试全部通过输出；若有归档产物给文件路径/大小/哈希。",
+                "回报父会话说明卡在哪一步和证据；读取话题接口缺权限时报具体 scope/错误。",
+            ),
+            "materials-bot-partner-pilot": (
+                "A-AAA 本机的伙伴配置/会话与技能绑定；A-AAA 的 D:/heartopia-materials "
+                "相关文档/报告（如需）；父会话回执（伙伴 id、技能清单、只读验证证据、切换方案）。",
+                "父会话核对伙伴 id/canonical session/工作区关联/启用技能清单/记忆条目存在且有具体输出；"
+                "若涉及文件校验，要求给出文件存在、字节大小与 sha-256。",
+                "回报父会话说明卡点，不用「建好了」代替可用验证。",
+            ),
+            "materials-bot-partner-bind-check": (
+                "A-AAA 远端 D:/heartopia-materials/PARTNER_VERIFY.md（若有更新）与父会话回执",
+                "核验回执结论明确（绑定成功/未成功/走错页面），给出 A-AAA 侧存在证据；"
+                "核对不含 App Secret，未改绑定、未停旧 bot。",
+                "说明卡在哪一步并回报父会话。",
+            ),
+        }
+        pack_paths = {}
+        for slug, (raw, method, failure) in real.items():
+            record = ledger(
+                slug, "/会话与技能绑定", raw_target=raw, kind="local",
+                dispatched_at_ms=self.now_ms - 3600_000, timeout_seconds=900)
+            record["delivery"]["verification_method"] = method
+            record["delivery"]["failure_handling"] = failure
+            pack_paths[slug] = make_pack(self.packs, slug, record)
+        with mock.patch.object(dispatch_ledger.delivery_verification, "verify_local",
+                               side_effect=AssertionError("远端/人工包不得调用 verify_local")), \
+                mock.patch.object(dispatch_ledger.delivery_verification, "verify_http",
+                                  side_effect=AssertionError("远端/人工包不得调用 verify_http")):
+            result = dispatch_ledger.scan_packs(
+                self.packs, now_ms=self.now_ms, include_alert=False)
+        self.assertEqual(1, result["exit_code"])
+        self.assertEqual([], result["errors"])
+        self.assertEqual(3, len(result["findings"]))
+        for finding in result["findings"]:
+            self.assertEqual("overdue_no_receipt", finding["kind"])
+            self.assertEqual("manual", finding["category"])
+            self.assertEqual("MANUAL_VERIFY", finding["verification"]["reason_code"])
+            self.assertEqual("remote", finding["verification"]["kind"])
+            self.assertNotEqual("/会话与技能绑定", finding["target"])
+            self.assertNotIn("本轮记录与相关代码/测试", finding["target"] or "")
+            self.assertNotIn("不存在", finding["message"])
+        by_slug = {item["slug"]: item for item in result["records"]}
+        self.assertEqual("D:/heartopia-materials/REPORT.md",
+                         by_slug["materials-bot-thread-context"]["target"])
+        self.assertEqual("remote",
+                         by_slug["materials-bot-partner-pilot"]["verification_kind"])
+        # receipt.json 侧车登记后按既有 RECEIPT_REGISTERED 消除 finding，其他两包仍 manual。
+        dispatch_ledger.write_receipt_sidecar(pack_paths["materials-bot-partner-pilot"].parent, {
+            "receipt_at": dispatch_ledger.iso_from_ms(self.now_ms - 60_000),
+            "note": "AAA 第一阶段完成，回执已登记",
+            "recorded_at": dispatch_ledger.iso_from_ms(self.now_ms - 30_000),
+        })
+        result_after = dispatch_ledger.scan_packs(
+            self.packs, now_ms=self.now_ms, include_alert=False)
+        after = {item["slug"]: item for item in result_after["records"]}
+        self.assertEqual("RECEIPT_REGISTERED",
+                         after["materials-bot-partner-pilot"]["reason_code"])
+        self.assertEqual("delivered", after["materials-bot-partner-pilot"]["state"])
+        self.assertEqual("MANUAL_VERIFY",
+                         after["materials-bot-thread-context"]["reason_code"])
+        self.assertEqual("MANUAL_VERIFY",
+                         after["materials-bot-partner-bind-check"]["reason_code"])
+
+    def test_remote_declaration_with_explicit_local_marker_stays_local(self):
+        raw = (
+            "A-AAA 远端 D:/heartopia-materials/REPORT.md；"
+            f"母机收件落点为 `{self.target}`"
+        )
+        record = ledger(
+            "remote-decl-local-marker", str(self.target), raw_target=raw, kind="local",
+            dispatched_at_ms=self.now_ms - 60_000, expect_size=11)
+        record["delivery"]["verification_method"] = (
+            "父会话核对；核对本地收件文件存在、字节数与 SHA-256")
+        record["delivery"]["failure_handling"] = "回报父会话并重传"
+        make_pack(self.packs, "remote-decl-local-marker", record)
+        result = dispatch_ledger.scan_packs(
+            self.packs, now_ms=self.now_ms, include_alert=False)
+        self.assertEqual(0, result["exit_code"])
+        detail = result["records"][0]
+        self.assertEqual("local", detail["verification_kind"])
+        self.assertEqual("OK", detail["reason_code"])
+        self.assertEqual(str(self.target), detail["target"])
+
     def test_remote_manual_declaration_skips_local_and_is_manual_not_missing(self):
         raw = "`Z:\\remote\\xdt`（远端选定盘上的仓库绝对路径）"
         record = ledger(
