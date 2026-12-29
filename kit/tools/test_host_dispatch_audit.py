@@ -109,6 +109,19 @@ REAL_SCHEDULER_TARGET = (
 )
 
 
+# 2026-12-29T03:43:25Z 真实误报样本原文：用户主任务向新建远端队友发出的飞书渠道接入/认领
+# 个人机器人操作指引（只读 fixture 文本，不改会话库）。
+REAL_TEAMMATE_CHANNEL_INSTRUCTION = (
+    "你是舆情喵，刚在 小镇社区SSH 上建好。请只处理飞书渠道接入，不要改动其他配置："
+    "1) 调 cindy_helper 的 manage_teammate_channels，teammate_id 用 bot_1798515286169_ver3l4，"
+    "operation 传 {action:'list'}；2) 如果存在可认领的飞书个人机器人"
+    "（appId cli_aaeb2d8c62389bd4，名字小镇舆情喵），调用 operation "
+    "{action:'adopt_personal_bot', channel:'feishu'} 认领给自己；3) 再 list 一次，"
+    "把 connections 与 adoptable_personal_bots 的结果原样回报；若没有可认领的个人机器人，"
+    "就原样返回当前状态并说明本机设置里没有。不要输出任何 App Secret，不要发同步提问卡。"
+)
+
+
 def iso_from_ms(ms):
     return datetime.datetime.fromtimestamp(
         ms / 1000.0, tz=datetime.timezone.utc).isoformat()
@@ -467,6 +480,45 @@ class HostDispatchAuditTest(unittest.TestCase):
         self.assertEqual(data["summary"]["candidates"], 1)
         self.assertEqual(data["summary"]["violations"], 1)
         self.assertIn("重做模板", data["violations"][0]["message_summary"])
+
+    def test_real_teammate_channel_instruction_ignored_and_task_guard(self):
+        call_ms = NOW_MS - 5 * 60 * 1000
+        self.fx.add_session(
+            "1bc459db-41d5-4d48-bef8-2d3730aa9a0d",
+            title="新建舆情喵飞书Bot及SSH工作伙伴", source="desktop")
+        self.fx.add_call("teammate-real", call_ms, {
+            "target_session_id": TARGET_REMOTE,
+            "message": REAL_TEAMMATE_CHANNEL_INSTRUCTION,
+        }, session_id="1bc459db-41d5-4d48-bef8-2d3730aa9a0d")
+        # 通用语义相样本（不依赖会话 id / 标题 / 目标 id）同样不计候选。
+        self.fx.add_call("teammate-syn1", call_ms + 1000, {
+            "target_session_id": TARGET_REMOTE,
+            "message": "新队友刚建好，请只处理飞书渠道绑定，认领个人机器人后回报结果，不要改动其他配置。",
+        })
+        self.fx.add_call("teammate-syn2", call_ms + 2000, {
+            "target_session_id": TARGET_REMOTE,
+            "message": "请调 manage_teammate_channels 查看 connections 并 adopt_personal_bot 认领飞书机器人。",
+        })
+        # 带真实任务派发语义的 teammate / 渠道消息仍必须判违规。
+        tasks = [
+            "请给新队友做完机器人配置后生成角色设定文档并交付上传到 A-AAA，完成后回执。",
+            "新队友飞书渠道接入完成后，重做角色设定并上传交付包。",
+            "给新队友配置飞书机器人，按以下清单交付到 uploads 并写清落点。",
+        ]
+        for index, text in enumerate(tasks):
+            self.fx.add_call(f"teammate-task{index}", call_ms + 3000 + index * 1000, {
+                "target_session_id": TARGET_REMOTE, "message": text,
+            })
+        code, out, err = run_cli(self.base_args("--json"))
+        self.assertEqual(code, 1, err)
+        data = json.loads(out)
+        self.assertEqual(data["summary"]["candidates"], 3)
+        self.assertEqual(data["summary"]["violations"], 3)
+        self.assertEqual(data["summary"]["compliant"], 0)
+        sources = [v["message_summary"] for v in data["violations"]]
+        self.assertTrue(any("新队友" in item for item in sources))
+        self.assertTrue(any("请给新队友做完机器人配置" in item for item in sources))
+        self.assertNotIn("舆情喵", json.dumps(data, ensure_ascii=False))
 
     def test_ticket_dispatch_message_ignored(self):
         call_ms = NOW_MS - 5 * 60 * 1000

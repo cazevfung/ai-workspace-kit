@@ -141,6 +141,26 @@ CARE_TASK_GUARD_RE = re.compile(
     r"生成(?!器)|请做|重新做|重做|开始做|开干|交付包|新建任务",
     re.I,
 )
+# 队友/机器人开通与渠道绑定类非任务指令：新建队友/刚建好的队友调用
+# manage_teammate_channels / adopt_personal_bot 认领个人飞书机器人、接入/绑定飞书渠道等。
+# 按通用文本语义识别，不按会话 id / 标题 / 目标 id / slug 特判；带强任务派发语义的仍当任务。
+TEAMMATE_CHANNEL_NOTICE_RE = re.compile(
+    r"manage_teammate_channels|adopt_personal_bot|adoptable_personal_bots|teammate_id|"
+    r"认领[^\n]{0,20}(?:机器人|飞书|渠道)|"
+    r"(?:飞书)?渠道(?:接入|认领|绑定|开通)|"
+    r"(?:个人)?飞书(?:个人)?机器人|个人机器人|"
+    r"(?:新建|刚建好|新)(?:的)?队友|新队友|"
+    r"机器人(?:渠道|接入|绑定|认领|开通)",
+    re.I,
+)
+# 强任务派发守卫：带这些正文特征的仍是真实任务派发，渠道开通语义不得误排。
+TEAMMATE_CHANNEL_GUARD_RE = re.compile(
+    r"【用户同意推进|用户(?:同意|要求|说)[^\n]{0,20}(?:推进|开始|做)|"
+    r"请先读上下文包|先读上下文包并复述|按以下(?:清单|要求|步骤)|请按以下|"
+    r"完成后回执|交付到|交付包|上传|生成(?!器)|产出|请做|请继续|"
+    r"重新做|重做|返工|续做|开始做|开干|新建任务|制作|撰写",
+    re.I,
+)
 # 调度会话（定时任务 / 看护 / 值守等）：宿主 `sessions.source='scheduler'` 或标题以
 # `[Schedule]` 开头。它们的自动 send_to_session 通知不属于主持直发任务，候选收窄阶段排除。
 SCHEDULER_TITLE_RE = re.compile(r"^\s*\[Schedule\]", re.I)
@@ -434,6 +454,9 @@ def is_non_task_notice(message) -> bool:
     if not text:
         return False
     if CARE_REMINDER_RE.search(text) and not CARE_TASK_GUARD_RE.search(text):
+        return True
+    if (TEAMMATE_CHANNEL_NOTICE_RE.search(text)
+            and not TEAMMATE_CHANNEL_GUARD_RE.search(text)):
         return True
     if TASK_BODY_RE.search(text):
         return False

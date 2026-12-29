@@ -30,9 +30,12 @@ SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 URL_TERMINATORS = r"\s；;，,。、：（）【】\[\]「」『』《》〈〉〔〕！？`\"“”‘’<>"
 # 本地路径可含空格；只以中文 / ASCII 分隔符、括号、引号与换行制表符为边界。
 LOCAL_TERMINATORS = r"\t\r\n\f\v；;，,。、：（）【】\[\]「」『』《》〈〉〔〕！？`\"“”‘’<>"
+CJK_CHAR = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+# 未包裹路径遇到「空格 + 中文描述」时在此截断（反引号等包裹的含空格路径保留原样）。
+LOCAL_SPACE_CJK_RE = re.compile(rf"[ \t]+(?=[{CJK_CHAR}])")
 TARGET_TERMINATORS = URL_TERMINATORS
 ABSOLUTE_TARGET_RE = re.compile(
-    rf"(https?://[^{URL_TERMINATORS}]+|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^{LOCAL_TERMINATORS}]+|\\\\[^{LOCAL_TERMINATORS}]+|(?<![A-Za-z0-9])/(?![ \t\r\n])[^{LOCAL_TERMINATORS}]+)"
+    rf"(https?://[^{URL_TERMINATORS}]+|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^{LOCAL_TERMINATORS}]+|\\\\[^{LOCAL_TERMINATORS}]+|(?<![A-Za-z0-9{CJK_CHAR}_])/(?![ \t\r\n])[^{LOCAL_TERMINATORS}]+)"
 )
 WRAPPED_TOKEN_RE = re.compile(
     r"`+([^`\n]+)`+"
@@ -55,6 +58,9 @@ LOCAL_PREFERENCE_RE = re.compile(
 )
 LOCAL_LANDING_MARKER_RE = re.compile(
     r"母机收件落点|本地收件落点|本机收件落点|母机落点|本机落点|本地落点|落盘"
+)
+EXPLICIT_LOCAL_DIR_MARKER_RE = re.compile(
+    r"母机收件目录|本地收件目录|本机收件目录|收件目录"
 )
 LOCAL_VERIFICATION_RE = re.compile(
     r"本地落盘为准|以本地落盘|本地落盘核验|以本地(?:路径|文件)?为准|按本地(?:落盘|路径|文件)核验"
@@ -98,14 +104,33 @@ SELF_CHOSEN_NAME_RE = re.compile(
 )
 REMOTE_VERIFICATION_RE = re.compile(
     r"远端回执"
+    r"|父会话\s*(?:回执|核对|核验|检查|确认|复核|验证|读取|说明|回报)"
+    r"|回报\s*父会话"
+    r"|A-AAA\s*(?:远端|本机|侧)"
+    r"|(?:远端|人工)\s*(?:核验|核对|检查|确认|复核|验证)"
+    r"|人工核验"
+    r"|协调侧\s*(?:读取|读|核对|核验|检查|确认|复核|验证)"
     r"|远端[^。；;\n]{0,20}(?:核对|核验|检查|确认|复核|验证)"
-    r"|(?:协调侧|协调方|母机|本机|本地)[^。；;\n]{0,16}(?:核对|核验|检查|确认|复核|验证)[^。；;\n]{0,16}远端",
+    r"|(?:协调侧|协调方|母机|本机|本地)[^。；;\n]{0,16}(?:核对|核验|检查|确认|复核|验证)[^。；;\n]{0,16}远端"
+    r"|(?:核验|核对)?回执\s*(?:结论|给出|声明|确认|不一致|不含)"
+    r"|(?:核对|核验|检查|确认)\s*回执",
     re.I,
 )
 
 
 def _trim_target(text):
     return str(text or "").rstrip(TRAILING_CHARS)
+
+
+def _trim_local_description(candidate):
+    """未包裹本地路径遇「空格 + 中文描述」截断；URL 与包裹 token 不受影响。"""
+    shown = str(candidate or "")
+    if not shown or shown.lower().startswith(("http://", "https://")):
+        return _trim_target(shown)
+    match = LOCAL_SPACE_CJK_RE.search(shown)
+    if match:
+        shown = shown[:match.start()]
+    return _trim_target(shown)
 
 
 def _wrapped_candidates(source):
@@ -131,7 +156,10 @@ def extract_absolute_target(value):
     match = ABSOLUTE_TARGET_RE.search(source)
     if not match:
         return None
-    return _trim_target(match.group(1))
+    candidate = _trim_target(match.group(1))
+    if not candidate.lower().startswith(("http://", "https://")):
+        candidate = _trim_local_description(candidate)
+    return candidate or None
 
 
 def extract_local_target(value):
@@ -142,6 +170,8 @@ def extract_local_target(value):
             return candidate
     for match in ABSOLUTE_TARGET_RE.finditer(source):
         candidate = _trim_target(match.group(1))
+        if candidate and not candidate.lower().startswith(("http://", "https://")):
+            candidate = _trim_local_description(candidate)
         if candidate and not candidate.lower().startswith(("http://", "https://")):
             return candidate
     return None
@@ -233,6 +263,8 @@ def extract_declared_directory(raw_target):
             candidates.append((match.start(), match.end(), candidate))
     for match in ABSOLUTE_TARGET_RE.finditer(source):
         candidate = _trim_target(match.group(1))
+        if candidate and not candidate.lower().startswith(("http://", "https://")):
+            candidate = _trim_local_description(candidate)
         if candidate and not candidate.lower().startswith(("http://", "https://")):
             candidates.append((match.start(), match.end(), candidate))
     for start, end, candidate in sorted(candidates, key=lambda item: item[0]):
@@ -385,12 +417,12 @@ def is_remote_manual_verification(method, raw_target, failure_handling=None):
     raw = str(raw_target or "")
     method_text = str(method or "")
     failure_text = str(failure_handling or "")
-    combined = "\n".join([method_text, failure_text])
+    combined = "\n".join([method_text, failure_text, raw])
     if not REMOTE_VERIFICATION_RE.search(combined):
         return False
     if resolve_declared_local_target(method_text, raw, failure_text):
         return False
-    if LOCAL_LANDING_MARKER_RE.search(raw):
+    if LOCAL_LANDING_MARKER_RE.search(raw) or EXPLICIT_LOCAL_DIR_MARKER_RE.search(raw):
         return False
     target = extract_absolute_target(raw)
     if target and target.lower().startswith(("http://", "https://")):
