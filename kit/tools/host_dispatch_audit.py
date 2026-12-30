@@ -368,7 +368,8 @@ def load_packs(packs_dir):
 def extract_send_call(content):
     """从 `messages.content` 解析 send_to_session 调用参数；不是则返回 None。
 
-    兼容 `mcp:cindy_helper:call_tool` 嵌套 `{"name":"send_to_session","args":...}`、
+    兼容以 `call_tool` 结尾的工具命名变体（如 `mcp__cindy_helper__call_tool`、
+    `mcp:cindy_helper:call_tool`、裸 `call_tool`）嵌套 `{"name":"send_to_session","args":...}`、
     直接 `toolName=send_to_session` 与旧式 `{"name":"send_to_session","args":...}`。
     """
     try:
@@ -381,7 +382,7 @@ def extract_send_call(content):
     inp = parsed.get("input")
     if tool == "send_to_session" or tool.endswith(":send_to_session"):
         return inp if isinstance(inp, dict) else {}
-    if tool.endswith(":call_tool") or tool == "call_tool":
+    if tool == "call_tool" or re.search(r"(?:^|[:_.])call_tool$", tool):
         if isinstance(inp, dict) and inp.get("name") == "send_to_session":
             args = inp.get("args")
             return args if isinstance(args, dict) else {}

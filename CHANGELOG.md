@@ -1,5 +1,43 @@
 # 更新记录
 
+## 0.9.3（2026-12-31）
+
+2026-12-31 发布。**这一版把套件从 0.9.2 同步到 `D:/AI工作区` 当前 master（`ccff0cb`，R-068 已收尾，含连续增量 R-067~R-068），带来主持直发审计识别 ACP 等工具命名变体（`mcp__cindy_helper__call_tool` 的 `{name:"send_to_session",args}` 不再漏扫，其他工具名不误抓），以及值守提示词自身必须写入 Git Bash 禁 `>nul`/`2>nul` 规则、修改后回读确认调度配置未变；同步逐件对齐 `KEEP_AS_IS`，保住套件独有适配。**
+
+同步只读原工作区，不碰它的任何字节；跑完后自动脱敏，再逐件核对套件独有文件，最后在仓库检出与源码包两种口径下跑全量测试与安装核验。
+
+### 同步了什么
+
+在套件根跑 `python maintainer/sync_from_origin.py --origin D:/AI工作区`（退出码 0，再跑一次幂等，第二次运行后 `git status --porcelain` 不新增差异）。同步脚本打印的九项文件数：
+
+- 框架代码：`task_center` 7 个文件、`tools` 70 个（工作区 tools 源文件 85 个，减去 `KEEP_AS_IS` 中的 15 个 tools 文件）、`tests` 42 个、`examples` 2 个；
+- 文档与钩子：`docs` 15 个、`.githooks` 1 个；
+- 技能：`skills/generic` 126 个文件（22 个通用技能）、`skills/workspace` 46 个文件（7 个工作区技能；另有 `skill-routing/installed-skills.md` 1 个文件由 `KEEP_AS_IS` 跳过覆盖，保持套件版）；
+- 设计史：`design/PRD` 20 个文件；套件自有的 `kit/PRD/` 8 份、`kit/tasks/` 起步模板四件与 `panel/` 没有动。
+- 同步后的自动脱敏报告命中 13 个文件；`python maintainer/redact_for_public.py --check` 退出码 0。
+
+这一版增量来自 R-067~R-068，同步更新这些文件：`kit/tools/host_dispatch_audit.py`（`extract_send_call` 改为按 `(?:^|[:_.])call_tool$` 通用识别以 `call_tool` 结尾的工具命名变体，如 `mcp__cindy_helper__call_tool` / `mcp:cindy_helper:call_tool` / 裸 `call_tool`，仅 `input.name == "send_to_session"` 且 `args` 为对象时解析，其他工具名返回 None，不硬编码会话 id / 标题 / 目标 id / slug；+3/-2 行）、`kit/tools/test_host_dispatch_audit.py`（补 ACP 命名变体正反例、非 `send_to_session` 不误抓与既有过滤/退出码回归，+120/-4 行）、`kit/docs/跨机执行.md`（§12 补审计识别 ACP 等工具命名变体一句，1 行）以及 `KEEP_AS_IS` 手工合并的 `kit/docs/无人值守派单.md` 与 `skills/workspace/skill-routing/installed-skills.md`（见下）。上游 `tasks/` 的计划与收尾包、`tasks/round.md`、`tasks/rounds.md` 不同步进 `kit/tasks/`。
+
+### KEEP_AS_IS 怎么收口
+
+`KEEP_AS_IS` 共 23 条（本版清单未变）。用 `git -C D:/AI工作区 diff --stat e014357..ccff0cb` 逐件核对：原有 23 条里只有两份有改动，已分别手工合并并保住套件适配；其余 21 条在 R-067~R-068 没有改动，保持套件版不动：
+
+- `kit/docs/无人值守派单.md`：合入 R-067 的 §10 值守操作约束（规则必须直接写进值守调度提示词本身，修改或重建后用 `schedule_get` 回读确认提示词含禁止 `>nul`/`2>nul`、用 `>/dev/null`/`2>/dev/null` 替代的明确句子且 cron/timezone/model/silent/id 未变；公开套件不保留上游调度提示词的真实 id）与 R-068 的 §13 主持直发审计 ACP 命名变体口径；保留 AWK-127 的 `awaiting_review` 派执行闸门、§3 / §4 判据与 §11 变更记录，命令路径继续保持 `{{WORKSPACE}}`。
+- `skills/workspace/skill-routing/installed-skills.md`：合入 R-068 新增的 `music-led-opening-video` 与 `psd-corpus-classification` 两行「本机通用 / 明确不接」登记；保留套件独有的 `bootstrap-workspace` 登记行，否则装出来的工作区跑 `check_routing.py` 会报 `undispositioned-skill`。
+- 其余原有保留项 `kit/tools/auto_merge.py`、`work_gate.py`、`next_action.py`、`kit/task_center/__main__.py`、`core.py`、`kit/docs/closing.md`、`kit/docs/protocol.md`、`kit/tools/test_eol_check.py`、`test_work_gate.py`、`test_auto_merge.py`、`test_auto_merge_gates.py`、`test_auto_merge_zones.py`、`test_next_action.py`、`test_start_ticket.py`、`test_brief_gate.py`、`delivery_verification.py`、`test_verify_delivery.py`、`test_dispatch_ledger.py`、`test_register_installed_skill.py`、`kit/tests/test_merge.py`、`test_revise_semantics.py` 保持套件版；`install.py` 的 `copy_tree` 跳过 `.data` / `.worktrees` / `.git` 的适配未动，`ls kit/tasks` 仍是四件起步模板。
+
+### 用例数与闸门
+
+**本机仓库（git 检出）**：`python tools/run_tests.py` 汇总 `tests/ 455 OK；tools/ 1096 OK | 合计 1551 项`，末行 `结果：全部通过`；5 条 skip（`test_brief_gate` 1 条、`test_close_gate` 1 条、`test_dispatch_ledger` 2 条真实历史派发包目录前提不成立、`test_doc_gate` 1 条）。`python verify/verify_install.py` 24/24 项全部 PASS。`python maintainer/redact_for_public.py --check` 退出码 0。
+
+**源码包（非 git 目录）**：把 `dist/ai-workspace-kit-0.9.3-source.zip` 解到非 git 临时目录跑同一条命令，汇总 `tests/ 455 OK；tools/ 1096 OK | 合计 1551 项`，末行 `结果：全部通过`；12 条 skip（`test_eol_check` 4 条、`test_doc_gate` 2 条、`test_auto_merge_zones` 1 条、`test_work_gate` 1 条、`test_close_gate` 1 条、`test_brief_gate` 1 条、`test_dispatch_ledger` 2 条，均为非 git 工作树前提不成立、真实历史派发包目录或 dogfood 简报不在包内；补法是在该目录 `git init` 并提交一次，或补回对应 `.data` 历史派发包 / `.data/untracked` 简报），没有删断言或迁就环境。
+
+### 发布件
+
+- `VERSION` 与 `plugin/draft/ghost.json` 的 `version` 都改为 `0.9.3`；`CHANGELOG.md`、`README.md` 与 `README.en.md` 同步更新到 0.9.3 的版本、用例数与本次同步能力口径。
+- `dist/` 只剩 `ai-workspace-kit-0.9.3.cindy`（`python tools/pack_plugin.py` 打出，包内 `ghost.json` 的 `version` 为 `0.9.3`，旧 `ai-workspace-kit-0.9.2.cindy` 已删除）与 `ai-workspace-kit-0.9.3-source.zip`（`git archive --format=zip --prefix=ai-workspace-kit-0.9.3/ HEAD` 生成，正式发布时协调会话从 `v0.9.3` tag 的树重生成）。
+- `v0.5.0` / `v0.5.1` / `v0.5.2` / `v0.6.0` / `v0.7.0` / `v0.7.1` / `v0.7.2` / `v0.8.0` / `v0.9.0` / `v0.9.1` / `v0.9.2` 已发 tag 与 Release 都没动；本单只交 `ticket/AWK-136` 分支，不 push、不合并 master、不打 `v0.9.3` tag、不建 GitHub Release（由协调会话在独立验收通过后做）。
+
 ## 0.9.2（2026-12-30）
 
 2026-12-30 发布。**这一版把套件从 0.9.1 同步到 `D:/AI工作区` 当前 master（`e014357`，R-066 已收尾，含连续增量 R-065~R-066），带来远端 / 人工核验声明优先于 `raw_target` 附带的本地路径片段、未包裹本地路径遇「空格 + 中文描述」截断与中文短语斜杠不当作 Unix 路径起点，以及主持直发审计排除队友 / 机器人开通与渠道绑定类非任务指令（带任务语义的仍按违规审计）；同步逐件对齐 `KEEP_AS_IS`，保住套件独有适配。**

@@ -197,17 +197,17 @@ class Fixture:
         conn.close()
 
     def add_call(self, msg_id, created_at_ms, args, session_id=HOST_SESSION,
-                 nested=True, tool=None):
+                 nested=True, tool=None, inner_name="send_to_session"):
         if nested:
             content = {
                 "toolUseId": "call_" + msg_id,
-                "toolName": "mcp:cindy_helper:call_tool",
-                "input": {"name": "send_to_session", "args": args},
+                "toolName": tool or "mcp:cindy_helper:call_tool",
+                "input": {"name": inner_name, "args": args},
             }
         else:
             content = {
                 "toolUseId": "call_" + msg_id,
-                "toolName": "send_to_session",
+                "toolName": tool or "send_to_session",
                 "input": args,
             }
         conn = sqlite3.connect(self.db_path)
@@ -915,6 +915,122 @@ class HostDispatchAuditTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("TASK_DB", err)
         self.assertIn("empty-task-center.sqlite3", err)
+
+    def test_extract_send_call_acp_variants_and_other_tools(self):
+        for tool_name in (
+            "mcp__cindy_helper__call_tool",
+            "mcp:cindy_helper:call_tool",
+            "call_tool",
+        ):
+            content = json.dumps({
+                "toolName": tool_name,
+                "input": {"name": "send_to_session", "args": {"x": 1}},
+            })
+            self.assertEqual(host_dispatch_audit.extract_send_call(content), {"x": 1}, tool_name)
+        for inner_name in (
+            "search_chat_history",
+            "list_projects",
+            "get_task_digest",
+            "list_available_models",
+        ):
+            content = json.dumps({
+                "toolName": "mcp__cindy_helper__call_tool",
+                "input": {"name": inner_name, "args": {"query": "send_to_session"}},
+            })
+            self.assertIsNone(host_dispatch_audit.extract_send_call(content), inner_name)
+        direct = json.dumps({
+            "toolName": "send_to_session",
+            "input": {"target_session_id": TARGET_REMOTE},
+        })
+        self.assertEqual(
+            host_dispatch_audit.extract_send_call(direct),
+            {"target_session_id": TARGET_REMOTE},
+        )
+        legacy = json.dumps({"name": "send_to_session", "args": {"x": 2}})
+        self.assertEqual(host_dispatch_audit.extract_send_call(legacy), {"x": 2})
+
+    def test_acp_format_remote_dispatch_without_pack_is_violation(self):
+        call_ms = NOW_MS - 5 * 60 * 1000
+        device = "bbab76a1a8833224592ffdd06454bfde990b456f82401105cf33e5b8e30597ef"
+        self.fx.add_call("acp1", call_ms, {
+            "agent_kind": "acp",
+            "device": device,
+            "working_dir": "%USERPROFILE%/Desktop",
+            "title": "远端新任务",
+            "message": LONG_TASK,
+        }, tool="mcp__cindy_helper__call_tool")
+        code, out, err = run_cli(self.base_args("--json"))
+        self.assertEqual(code, 1, err)
+        data = json.loads(out)
+        self.assertEqual(data["summary"]["candidates"], 1)
+        self.assertEqual(data["summary"]["violations"], 1)
+        item = data["violations"][0]
+        self.assertEqual(item["reason"], "NO_DISPATCH_PACK")
+        self.assertEqual(item["source_session_id"], HOST_SESSION)
+        self.assertEqual(item["target_device"], device)
+        self.assertTrue(item["remote"])
+
+    def test_acp_format_device_dispatch_with_pack_is_compliant(self):
+        call_ms = NOW_MS - 10 * 60 * 1000
+        device = "bbab76a1a8833224592ffdd06454bfde990b456f82401105cf33e5b8e30597ef"
+        self.fx.add_call("acp2", call_ms, {
+            "agent_kind": "acp",
+            "device": device,
+            "title": "W1-LF01 满版主视觉封面",
+            "message": LONG_TASK,
+        }, tool="mcp__cindy_helper__call_tool")
+        self.fx.add_pack("acp-pack", call_ms - 60 * 1000,
+                         target_session_id=None)
+        code, out, err = run_cli(self.base_args("--json"))
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["summary"]["candidates"], 1)
+        self.assertEqual(data["summary"]["violations"], 0)
+        self.assertEqual(data["summary"]["compliant"], 1)
+        self.assertEqual(data["compliant"][0]["matched_pack"]["slug"], "acp-pack")
+
+    def test_acp_non_send_to_session_tool_not_candidate(self):
+        call_ms = NOW_MS - 5 * 60 * 1000
+        self.fx.add_call("acp3", call_ms, {
+            "query": "如何使用 send_to_session 派发",
+            "target_session_id": TARGET_REMOTE,
+            "message": LONG_TASK,
+        }, tool="mcp__cindy_helper__call_tool", inner_name="search_chat_history")
+        code, out, err = run_cli(self.base_args("--json"))
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["summary"]["candidates"], 0)
+
+    def test_acp_format_existing_filters_still_apply(self):
+        call_ms = NOW_MS - 5 * 60 * 1000
+        self.fx.add_call("acp-receipt", call_ms, {
+            "target_session_id": TARGET_REMOTE,
+            "message": "AW-254 / 状态 awaiting_review / 提交 a939dee273d029869cb2e3f37e3f4932d8749d8c",
+        }, tool="mcp__cindy_helper__call_tool")
+        local_a = "7bc80c3d-9d16-4e98-b743-425e3ba88fc4"
+        self.fx.add_call("acp-local", call_ms + 1000, {
+            "target_session_id": local_a, "message": LONG_TASK,
+        }, tool="mcp__cindy_helper__call_tool")
+        self.fx.add_call("acp-notice", call_ms + 2000, {
+            "target_session_id": TARGET_REMOTE,
+            "message": REAL_MECHANISM_REMINDER,
+        }, tool="mcp__cindy_helper__call_tool")
+        self.fx.add_session("acp-sched-sid", title="[Schedule] ACP 看护",
+                            source="scheduler")
+        self.fx.add_call("acp-sched", call_ms + 3000, {
+            "target_session_id": TARGET_REMOTE, "message": LONG_TASK,
+        }, session_id="acp-sched-sid", tool="mcp__cindy_helper__call_tool")
+        self.fx.add_session("acp-exec-sid", title="执行会话")
+        self.fx.add_attempt("acp-attempt", session_id="acp-exec-sid")
+        self.fx.add_call("acp-exec", call_ms + 4000, {
+            "target_session_id": TARGET_REMOTE,
+            "message": "进度：" + LONG_TASK,
+        }, session_id="acp-exec-sid", tool="mcp__cindy_helper__call_tool")
+        code, out, err = run_cli(self.base_args("--json"))
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["summary"]["candidates"], 0)
+        self.assertEqual(data["violations"], [])
 
     def test_task_db_does_not_modify_file_bytes(self):
         call_ms = NOW_MS - 5 * 60 * 1000
