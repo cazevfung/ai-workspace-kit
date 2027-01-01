@@ -8,7 +8,7 @@
 
 [The problem](#the-problem-it-solves) · [What it is](#what-it-is) · [Context boundaries](#context-boundaries) · [Life of a ticket](#the-life-of-one-ticket) · [Gates](#gates-and-decision-points) · [Known limitations](#known-limitations) · [Install](#install) · [Demo](#verification-and-demo)
 
-The workflow has run dozens of tickets in a real project; stripped of project-specific content, it is packaged here at version 0.9.3. It needs Python 3.10+ and an agent host that reads `AGENTS.md`. Dispatch inside Cindy is measured (`create_project` / `send_to_session`); hosts such as Claude Code and Codex are only covered at the "files, scripts and cron" layer — dispatch there follows the manual plan under "Two kinds of host" below. The kit has not run the full loop on those hosts, so this README does not claim "supported".
+The workflow has run dozens of tickets in a real project; stripped of project-specific content, it is packaged here at version 0.9.4. It needs Python 3.10+ and an agent host that reads `AGENTS.md`. Dispatch inside Cindy is measured (`create_project` / `send_to_session`); hosts such as Claude Code and Codex are only covered at the "files, scripts and cron" layer — dispatch there follows the manual plan under "Two kinds of host" below. The kit has not run the full loop on those hosts, so this README does not claim "supported".
 
 ---
 
@@ -331,7 +331,7 @@ ai-workspace/
 └── .githooks/             # commit hooks
 ```
 
-The skills are also installed to `~/.agents/skills`, so an agent can read them in any project; `v0.9.3` installs 29:
+The skills are also installed to `~/.agents/skills`, so an agent can read them in any project; `v0.9.4` installs 29:
 
 - **Workspace skills (7):** `prd-authoring`, `pdsa-workflow`, `ticket-dispatch`, `plan-gate`, `skill-routing`, `shared-resource-identity`, `bootstrap-workspace`
 - **General skills (22):** `brainstorming`, `writing-plans`, `executing-plans`, `test-driven-development`, `systematic-debugging`, `verification-before-completion`, `code-review-and-quality`, `requesting-code-review`, `receiving-code-review`, `merge-latest-branches`, `writing-skills`, `shuo-ren-hua`, `dispatching-parallel-agents`, `subagent-driven-development`, `resumable-implementation-contracts`, `using-git-worktrees`, `doubt-driven-development`, `planning-and-task-breakdown`, `project-routing`, `handoff-to-workspace`, `ui-design`, `video-jerky-repair`

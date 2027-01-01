@@ -8,7 +8,7 @@ English version: [README.en.md](README.en.md)
 
 [它解决什么问题](#它解决什么问题) · [它是什么](#它是什么) · [上下文边界](#上下文边界) · [一张单的一生](#一张单的一生) · [闸门与判定点](#闸门与判定点) · [已知限制](#已知限制) · [安装](#安装) · [验证与 demo](#验证与-demo)
 
-这套流程在一个真实项目里跑过几十张工单，去掉项目专属内容之后打包成本套件，当前版本 0.9.3。运行需要 Python 3.10+，以及一个会读 `AGENTS.md` 的 agent 宿主。Cindy 里的派发已实测（`create_project` / `send_to_session`）；Claude Code、Codex 这类宿主只保证「文件、脚本与 cron」这一层，派单按下文「两种宿主」那一节的手工计划走——本套件没有在这些宿主上真跑过完整闭环，所以不写「已支持」。
+这套流程在一个真实项目里跑过几十张工单，去掉项目专属内容之后打包成本套件，当前版本 0.9.4。运行需要 Python 3.10+，以及一个会读 `AGENTS.md` 的 agent 宿主。Cindy 里的派发已实测（`create_project` / `send_to_session`）；Claude Code、Codex 这类宿主只保证「文件、脚本与 cron」这一层，派单按下文「两种宿主」那一节的手工计划走——本套件没有在这些宿主上真跑过完整闭环，所以不写「已支持」。
 
 ---
 
@@ -370,7 +370,7 @@ ai-workspace/
 └── .githooks/             # commit 钩子
 ```
 
-技能同时装在 `~/.agents/skills`，所以在任何项目里都能被 agent 读到；`v0.9.3` 共 29 个：
+技能同时装在 `~/.agents/skills`，所以在任何项目里都能被 agent 读到；`v0.9.4` 共 29 个：
 
 - **工作区技能（7）**：`prd-authoring`、`pdsa-workflow`、`ticket-dispatch`、`plan-gate`、`skill-routing`、`shared-resource-identity`、`bootstrap-workspace`
 - **通用技能（22）**：`brainstorming`、`writing-plans`、`executing-plans`、`test-driven-development`、
@@ -451,7 +451,7 @@ python tools/schedule_plan.py --workspace /path/to/你的工作区 --json  # 交
 
 ### 插件：装、启动、它会报出五步计划
 
-仓库里的 `dist/ai-workspace-kit-0.9.3.cindy` 是已经打好的包；`python tools/test_plugin_pack.py` 会拆开验：清单、`main.js`、真实图标（1024×1024 PNG）都在包里，图标与清单跟源码一致。
+仓库里的 `dist/ai-workspace-kit-0.9.4.cindy` 是已经打好的包；`python tools/test_plugin_pack.py` 会拆开验：清单、`main.js`、真实图标（1024×1024 PNG）都在包里，图标与清单跟源码一致。
 
 1. **装** —— 在 Cindy 侧边栏「插件」里导入本地包，选中这个文件，确认。**这一步必须由人点**：导入会把插件写进用户目录并启用，Agent 不代点，也不在你没看权限清单时替你确认。装上是本地开发副本，不经过市场审核。
 2. **启动** —— 在任意会话里敲 `$ai-workspace <你的工作区绝对路径>`，或者说「把这条路径加成项目、开一个协调会话」。它会调 `bootstrap`。

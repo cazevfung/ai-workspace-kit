@@ -138,6 +138,8 @@
 | video-caption-edit-jianying | 本机通用 | 明确不接 | 视频创作项目面：剪映草稿、口播精剪、开场片/PV 创作向剪辑 | 31 个判断节点里没有剪映草稿与创作向剪辑的归口；与 video-post-ops（非创作后期）、video-subtitle-srt（字幕）、video-jerky-repair（卡顿修复）相邻分工，不参与工作区 31 个判断节点 |
 | music-led-opening-video | 本机通用 | 明确不接 | 内容生产/视频创作项目面：年会/晚会开场片、年度回顾短片与音乐先行的宣传成片制作 | 31 个判断节点里没有音乐先行开场片/年度短片创作的归口；不参与本工作区判断节点 |
 | psd-corpus-classification | 本机通用 | 明确不接 | 内容生产/PSD 图像整理项目面：整库 PSD/PSB 只读整理归类与台账 | 31 个判断节点里没有整库 PSD/PSB 语料整理的归口；不参与本工作区判断节点 |
+| heartopia-login-assist | 本机通用 | 明确不接 | 心动小镇登录业务面：平台扫码登录截图、飞书群加急与登录成功轮询 | 业务登录求助流程，不是本工作区 31 个判断节点 |
+| heartopia-publish-doc | 本机通用 | 明确不接 | 心动小镇发布文案业务面：发布内容排期定位与标准《发布文案》飞书文档创建补全（项目真身 D:/quark-publisher/skills/heartopia-publish-doc） | 业务文档创建，不是本工作区 31 个判断节点 |
 
 ## 维护规则
 
