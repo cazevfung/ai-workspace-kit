@@ -1,5 +1,42 @@
 # 更新记录
 
+## 0.9.4（2027-01-02）
+
+2027-01-02 发布。**这一版把套件从 0.9.3 同步到 `D:/AI工作区` 当前 master（`4ef0e5d`，R-068 已收尾，含连续增量 R-068 之后 AW-273），带来已装 skill 处置表新增 `heartopia-login-assist` 与 `heartopia-publish-doc` 两条「本机通用 / 明确不接」登记行；同步逐件对齐 `KEEP_AS_IS`，保住套件独有适配。**
+
+同步只读原工作区，不碰它的任何字节；跑完后自动脱敏，再逐件核对套件独有文件，最后在仓库检出与源码包两种口径下跑全量测试与安装核验。
+
+### 同步了什么
+
+在套件根连续跑两次 `python maintainer/sync_from_origin.py --origin D:/AI工作区`（两次退出码 0，第二次运行后 `git status --porcelain` 不新增差异，同步幂等）。同步脚本打印的九项文件数：
+
+- 框架代码：`task_center` 7 个文件、`tools` 70 个（工作区 tools 源文件 85 个，减去 `KEEP_AS_IS` 中的 15 个 tools 文件）、`tests` 42 个、`examples` 2 个；
+- 文档与钩子：`docs` 15 个、`.githooks` 1 个；
+- 技能：`skills/generic` 126 个文件（22 个通用技能）、`skills/workspace` 46 个文件（7 个工作区技能；另有 `skill-routing/installed-skills.md` 1 个文件由 `KEEP_AS_IS` 跳过覆盖，保持套件版）；
+- 设计史：`design/PRD` 20 个文件；套件自有的 `kit/PRD/` 8 份、`kit/tasks/` 起步模板四件与 `panel/` 没有动。
+- 同步后的自动脱敏报告命中 13 个文件；`python maintainer/redact_for_public.py --check` 退出码 0。
+
+这一版增量来自 `ccff0cb..4ef0e5d`（AW-273），上游只改了 `.agents/skills/skill-routing/installed-skills.md` 两份登记行，同步更新到套件 `skills/workspace/skill-routing/installed-skills.md`：新增 `heartopia-login-assist`（心动小镇登录业务面：平台扫码登录截图、飞书群加急与登录成功轮询）与 `heartopia-publish-doc`（心动小镇发布文案业务面：发布内容排期定位与标准《发布文案》飞书文档创建补全）两行「本机通用 / 明确不接」。上游 `tasks/` 的计划与收尾包、`tasks/round.md`、`tasks/rounds.md` 不同步进 `kit/tasks/`。
+
+### KEEP_AS_IS 怎么收口
+
+`KEEP_AS_IS` 共 23 条（本版清单未变）。用 `git -C D:/AI工作区 diff --name-only ccff0cb..4ef0e5d` 逐件核对：原有 23 条里只有 `skills/workspace/skill-routing/installed-skills.md` 一份有改动，已手工合并并保住套件适配；其余 22 条在这一段没有改动，保持套件版不动：
+
+- `skills/workspace/skill-routing/installed-skills.md`：合入 AW-273 的 `heartopia-login-assist` 与 `heartopia-publish-doc` 两行「本机通用 / 明确不接」登记；保留套件独有的 `bootstrap-workspace` 登记行，否则装出来的工作区跑 `check_routing.py` 会报 `undispositioned-skill`。
+- 其余原有保留项 `kit/tools/auto_merge.py`、`work_gate.py`、`next_action.py`、`kit/task_center/__main__.py`、`core.py`、`kit/docs/无人值守派单.md`、`closing.md`、`protocol.md`、`kit/tools/test_eol_check.py`、`test_work_gate.py`、`test_auto_merge.py`、`test_auto_merge_gates.py`、`test_auto_merge_zones.py`、`test_next_action.py`、`test_start_ticket.py`、`test_brief_gate.py`、`delivery_verification.py`、`test_verify_delivery.py`、`test_dispatch_ledger.py`、`test_register_installed_skill.py`、`kit/tests/test_merge.py`、`test_revise_semantics.py` 保持套件版；`install.py` 的 `copy_tree` 跳过 `.data` / `.worktrees` / `.git` 的适配未动，`ls kit/tasks` 仍是四件起步模板。
+
+### 用例数与闸门
+
+**本机仓库（git 检出）**：`python tools/run_tests.py` 汇总 `tests/ 455 OK；tools/ 1096 OK | 合计 1551 项`，末行 `结果：全部通过`；5 条 skip（`test_brief_gate` 1 条、`test_close_gate` 1 条、`test_dispatch_ledger` 2 条真实历史派发包目录前提不成立、`test_doc_gate` 1 条）。`python verify/verify_install.py` 24/24 项全部 PASS。`python maintainer/redact_for_public.py --check` 退出码 0。`python tools/doc_gate.py --all` 退出码 0。
+
+**源码包（非 git 目录）**：把 `dist/ai-workspace-kit-0.9.4-source.zip` 解到非 git 临时目录跑同一条命令，汇总 `tests/ 455 OK；tools/ 1096 OK | 合计 1551 项`，末行 `结果：全部通过`；12 条 skip（`test_eol_check` 4 条、`test_doc_gate` 2 条、`test_auto_merge_zones` 1 条、`test_work_gate` 1 条、`test_close_gate` 1 条、`test_brief_gate` 1 条、`test_dispatch_ledger` 2 条，均为非 git 工作树前提不成立、真实历史派发包目录或 dogfood 简报不在包内；补法是在该目录 `git init` 并提交一次，或补回对应 `.data` 历史派发包 / `.data/untracked` 简报），没有删断言或迁就环境。
+
+### 发布件
+
+- `VERSION` 与 `plugin/draft/ghost.json` 的 `version` 都改为 `0.9.4`；`CHANGELOG.md`、`README.md` 与 `README.en.md` 同步更新到 0.9.4 的版本、用例数与本次同步口径。
+- `dist/` 只剩 `ai-workspace-kit-0.9.4.cindy`（`python tools/pack_plugin.py` 打出，包内 `ghost.json` 的 `version` 为 `0.9.4`，旧 `ai-workspace-kit-0.9.3.cindy` 已删除）与 `ai-workspace-kit-0.9.4-source.zip`（`git archive --format=zip --prefix=ai-workspace-kit-0.9.4/ HEAD` 生成，正式发布时协调会话从 `v0.9.4` tag 的树重生成）。
+- `v0.5.0` / `v0.5.1` / `v0.5.2` / `v0.6.0` / `v0.7.0` / `v0.7.1` / `v0.7.2` / `v0.8.0` / `v0.9.0` / `v0.9.1` / `v0.9.2` / `v0.9.3` 已发 tag 与 Release 都没动；本单只交 `ticket/AWK-137` 分支，不 push、不合并 master、不打 `v0.9.4` tag、不建 GitHub Release（由协调会话在独立验收通过后做）。
+
 ## 0.9.3（2026-12-31）
 
 2026-12-31 发布。**这一版把套件从 0.9.2 同步到 `D:/AI工作区` 当前 master（`ccff0cb`，R-068 已收尾，含连续增量 R-067~R-068），带来主持直发审计识别 ACP 等工具命名变体（`mcp__cindy_helper__call_tool` 的 `{name:"send_to_session",args}` 不再漏扫，其他工具名不误抓），以及值守提示词自身必须写入 Git Bash 禁 `>nul`/`2>nul` 规则、修改后回读确认调度配置未变；同步逐件对齐 `KEEP_AS_IS`，保住套件独有适配。**
